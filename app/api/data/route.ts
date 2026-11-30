@@ -430,6 +430,7 @@ function mapMaintenance(row: any): any {
     participantes: participants,
     fechaCreacion: dateOnly(row.created_at) || "",
     fechaCierre: dateOnly(row.fecha_realizado) || undefined,
+    adminCompletadoAt: row.admin_completado_at || undefined,
     clienteNombre: row.cliente_nombre || undefined,
     edificio: row.sede_nombre || undefined,
   };
@@ -783,7 +784,7 @@ async function activityRows(payload: Payload = {}) {
   return rows;
 }
 
-function mapReport(row: any, participant: any, index: number): any {
+function mapReport(row: any, participant: any, index: number, liquidationLines?: Map<string, any>): any {
   const type = row.tipo === "actividad" ? "actividad_grupal" : row.tipo === "mantenimiento" ? "mantenimiento_preventivo" : row.tipo;
   const isMaintenance = row.tipo === "mantenimiento";
   // For group activities, `a.descripcion` is the client/building text sent
@@ -831,10 +832,23 @@ function mapReport(row: any, participant: any, index: number): any {
     { url: participantDelivery?.firmaReceptorUrl },
     evidenceFallbackBucket,
   );
-  const liquidation = jsonArray(row.liquidaciones).find((item) => item.participanteId === participant?.id || item.tecnicoId === participant?.tecnicoId);
   const approvals = jsonArray(row.aprobaciones);
-  const approval = approvals.find((item) => item.participanteId === participant?.id)
+  const participantApproval = approvals.find((item) => item.participanteId === participant?.id)
     || (participant?.id ? approvals.find((item) => !item.participanteId) : approvals[0]);
+  const isRecorrido = row.tipo === "recorrido";
+  const rejectedApproval = isRecorrido
+    ? (participantApproval?.estado === "rechazada" ? participantApproval : undefined)
+    : approvals.find((item) => item?.estado === "rechazada");
+  const approvedApproval = isRecorrido
+    ? (participantApproval?.estado === "aprobada" ? participantApproval : undefined)
+    : approvals.find((item) => item?.estado === "aprobada");
+  const approval = rejectedApproval || approvedApproval || participantApproval;
+  const estadoAprobacionLider = rejectedApproval
+    ? "rechazado"
+    : approvedApproval
+      ? "aprobado"
+      : "pendiente";
+
   const participantBase = number(participant?.valorBase, number(row.valor_base));
   const participantPercentage = number(participant?.porcentaje, 100);
   const canonicalAppliedAmount = roundCurrency(number(row.valor_aplicado) * participantPercentage / 100);
@@ -842,42 +856,73 @@ function mapReport(row: any, participant: any, index: number): any {
   const normalizedParticipantAmount = row.liquidacion_congelada
     ? storedParticipantAmount
     : canonicalAppliedAmount;
-  // Older approved reports can exist without a corresponding liquidation row.
-  // Keep them visible in the same approved-only source used by the mobile app;
-  // the fallback is deterministic and does not create a duplicate database row.
-  const liquidationDiscountPercentage = number(liquidation?.porcentajeDescuentoTardanza);
-  const normalizedLiquidationNet = Math.max(
-    0,
-    normalizedParticipantAmount - calculateLiquidationAmount(normalizedParticipantAmount, liquidationDiscountPercentage),
-  );
-  const promotePendingParticipant = Boolean(
-    !row.liquidacion_congelada
-      && participant?.id
-      && liquidation?.estado === "pendiente"
-      && approval?.estado === "aprobada"
-  );
-  const effectiveLiquidation = liquidation
-    ? {
-        ...liquidation,
-        ...(promotePendingParticipant ? { estado: "aprobado" } : {}),
+
+  let effectiveLiquidation: any;
+  let reportCostAmount = normalizedParticipantAmount;
+  let effectivePercentage = participantPercentage;
+
+  if (liquidationLines) {
+    const canonicalLine = participant?.id ? liquidationLines.get(`${row.id}:${participant.id}`) : undefined;
+    if (canonicalLine) {
+      effectivePercentage = number(canonicalLine.porcentaje, participantPercentage);
+      reportCostAmount = number(canonicalLine.valor_ganado_original);
+      effectiveLiquidation = {
+        id: canonicalLine.id,
+        estado: String(canonicalLine.estado_liquidacion || canonicalLine.estado || "pendiente"),
+        porcentaje: effectivePercentage,
+        valorBase: number(canonicalLine.valor_base),
+        valorGanado: number(canonicalLine.valor_ganado),
+        valorGanadoOriginal: number(canonicalLine.valor_ganado_original),
+        descuentoTardanza: number(canonicalLine.descuento_tardanza),
+        porcentajeDescuentoTardanza: number(canonicalLine.porcentaje_descuento_tardanza),
+      };
+    } else {
+      effectiveLiquidation = {
+        id: undefined,
+        estado: "anulado",
         porcentaje: participantPercentage,
-        valorBase: participantBase,
-        valorGanado: row.liquidacion_congelada ? number(liquidation.valorGanado) : normalizedLiquidationNet,
-        valorGanadoOriginal: row.liquidacion_congelada ? number(liquidation.valorGanadoOriginal) : normalizedParticipantAmount,
-      }
-    : (!row.liquidacion_congelada && participant?.id && approval?.estado === "aprobada"
-      // Cada participante comparte la aprobación del reporte grupal, aunque no envíe otra entrega.
-    ? {
-        id: `fallback:${row.id}:${participant?.id || "activity"}:${row.periodo_id || "period"}`,
-        estado: "aprobado",
-        porcentaje: participantPercentage,
-        valorBase: participantBase,
-        valorGanado: normalizedLiquidationNet,
-        valorGanadoOriginal: normalizedParticipantAmount,
+        valorBase: 0,
+        valorGanado: 0,
+        valorGanadoOriginal: 0,
         descuentoTardanza: 0,
         porcentajeDescuentoTardanza: 0,
-      }
-    : undefined);
+      };
+    }
+  } else {
+    const liquidation = jsonArray(row.liquidaciones).find((item) => item.participanteId === participant?.id || item.tecnicoId === participant?.tecnicoId);
+    const liquidationDiscountPercentage = number(liquidation?.porcentajeDescuentoTardanza);
+    const normalizedLiquidationNet = Math.max(
+      0,
+      normalizedParticipantAmount - calculateLiquidationAmount(normalizedParticipantAmount, liquidationDiscountPercentage),
+    );
+    const promotePendingParticipant = Boolean(
+      !row.liquidacion_congelada
+        && participant?.id
+        && liquidation?.estado === "pendiente"
+        && estadoAprobacionLider === "aprobado"
+    );
+    effectiveLiquidation = liquidation
+      ? {
+          ...liquidation,
+          ...(promotePendingParticipant ? { estado: "aprobado" } : {}),
+          porcentaje: participantPercentage,
+          valorBase: participantBase,
+          valorGanado: row.liquidacion_congelada ? number(liquidation.valorGanado) : normalizedLiquidationNet,
+          valorGanadoOriginal: row.liquidacion_congelada ? number(liquidation.valorGanadoOriginal) : normalizedParticipantAmount,
+        }
+      : (!row.liquidacion_congelada && participant?.id && estadoAprobacionLider === "aprobado"
+      ? {
+          id: `fallback:${row.id}:${participant?.id || "activity"}:${row.periodo_id || "period"}`,
+          estado: "aprobado",
+          porcentaje: participantPercentage,
+          valorBase: participantBase,
+          valorGanado: normalizedLiquidationNet,
+          valorGanadoOriginal: normalizedParticipantAmount,
+          descuentoTardanza: 0,
+          porcentajeDescuentoTardanza: 0,
+        }
+      : undefined);
+  }
   const metadata = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
   const reportId = participant?.id ? `${row.id}:${participant.id}` : `${row.id}:${index}`;
   return {
@@ -901,7 +946,7 @@ function mapReport(row: any, participant: any, index: number): any {
     reportadoPorId: row.creado_por_id,
     liderGrupoId: row.grupo_lider_id,
     grupoId: row.grupo_id,
-    porcentajeParticipacion: number(participant?.porcentaje, 100),
+    porcentajeParticipacion: effectivePercentage,
     // Un mantenimiento se informa en la fecha en que el técnico lo ejecutó, no en la
     // fecha programada: así cae en el corte correcto y aparece en Informes.
     fecha: (isMaintenance && participantDelivery?.fechaEjecucion ? dateOnly(participantDelivery.fechaEjecucion) : null)
@@ -935,7 +980,7 @@ function mapReport(row: any, participant: any, index: number): any {
     puntoLlegada: row.punto_llegada,
     tipoRecorrido: row.tipo_recorrido === "con_herramienta" ? "con_herramienta" : row.tipo_recorrido === "normal" ? "normal" : undefined,
     fotoHerramienta: ofType("herramienta")[0],
-    estadoAprobacionLider: approval?.estado === "aprobada" ? "aprobado" : approval?.estado === "rechazada" ? "rechazado" : "pendiente",
+    estadoAprobacionLider,
     fechaAprobacionLider: approval?.revisadoEn ? dateOnly(approval.revisadoEn) : undefined,
     costoCliente: row.valor_cliente == null ? undefined : number(row.valor_cliente),
     costoActividadDefault: number(row.valor_base),
@@ -948,7 +993,7 @@ function mapReport(row: any, participant: any, index: number): any {
     valorModificado: Math.abs(number(row.valor_aplicado) - number(row.valor_base)) > 0.01
       || (row.valor_sugerido != null && number(row.valor_sugerido) !== number(row.valor_base)),
     motivoModificacionValor: row.motivo_modificacion_valor || undefined,
-    costoActividad: normalizedParticipantAmount,
+    costoActividad: reportCostAmount,
     participantes: jsonArray(row.participantes),
     liquidacionId: effectiveLiquidation?.id,
     liquidacionEstado: effectiveLiquidation?.estado,
@@ -973,25 +1018,45 @@ function mapReport(row: any, participant: any, index: number): any {
   };
 }
 
-function mapReportRows(rows: any[], payload: Payload = {}) {
+async function loadPeriodLiquidationMap(periodoId?: unknown): Promise<Map<string, any> | undefined> {
+  const normalizedPeriodId = String(periodoId || "").trim();
+  if (!normalizedPeriodId) return undefined;
+  const lines = await getLiquidationRows(normalizedPeriodId);
+  const map = new Map<string, any>();
+  for (const line of lines) {
+    if (line.actividad_id && line.participante_id) {
+      map.set(`${line.actividad_id}:${line.participante_id}`, line);
+    }
+  }
+  return map;
+}
+
+function mapReportRows(rows: any[], payload: Payload = {}, liquidationLines?: Map<string, any>) {
   return rows.flatMap((row) => {
     const participants = jsonArray(row.participantes);
     const scopedParticipants = payload.participantOnly && payload.tecnicoId
       ? participants.filter((participant) => participant?.tecnicoId === payload.tecnicoId)
       : participants;
-    return (scopedParticipants.length ? scopedParticipants : [null]).map((participant, index) => mapReport(row, participant, index));
+    return (scopedParticipants.length ? scopedParticipants : [null]).map((participant, index) => mapReport(row, participant, index, liquidationLines));
   });
 }
 
 async function reportRows(payload: Payload = {}) {
-  return mapReportRows(await activityRows(payload), payload);
+  const [rows, liquidationLines] = await Promise.all([
+    activityRows(payload),
+    loadPeriodLiquidationMap(payload.periodoId),
+  ]);
+  return mapReportRows(rows, payload, liquidationLines);
 }
 
 async function reportPageRows(payload: Payload = {}) {
   const limit = Math.min(50, Math.max(1, Math.floor(number(payload.limit, 10))));
   const offset = Math.max(0, Math.floor(number(payload.offset)));
-  const rows = await activityRows({ ...payload, limit, offset });
-  const items = mapReportRows(rows, payload);
+  const [rows, liquidationLines] = await Promise.all([
+    activityRows({ ...payload, limit, offset }),
+    loadPeriodLiquidationMap(payload.periodoId),
+  ]);
+  const items = mapReportRows(rows, payload, liquidationLines);
   const total = number(rows[0]?.total_count, 0);
   return {
     items,
@@ -1329,19 +1394,13 @@ async function syncOpenLiquidationCopy(
   );
 }
 
-async function getLiveLiquidationRows(periodId: string, technicianIds?: string[] | null) {
+async function getLiveLiquidationRows(
+  periodId: string,
+  technicianIds?: string[] | null,
+  query: (sql: string, params: unknown[]) => Promise<{ rows: any[] }> = dbQuery,
+) {
   const freezeSchemaReady = await hasLiquidationFreezeSchema();
   const carryExpression = freezeSchemaReady ? "COALESCE(li.es_arrastre, false)" : "false";
-  const periodMembershipExpression = `EXISTS (
-      SELECT 1 FROM public.liquidacion_items li_period
-       WHERE li_period.periodo_id = pl.id
-         AND li_period.actividad_id = a.id
-    )${freezeSchemaReady ? `
-      OR EXISTS (
-        SELECT 1 FROM public.liquidacion_periodo_items snapshot_period
-         WHERE snapshot_period.periodo_id = pl.id
-           AND snapshot_period.actividad_id = a.id
-      )` : ""}`;
   const liveBaseValueSql = "COALESCE(p.valor_base, li.valor_base, a.valor_base, 0)";
   const livePercentageSql = "COALESCE(p.porcentaje, li.porcentaje, 0)";
   // For an open period the applied activity value is canonical. Reading an old
@@ -1355,7 +1414,7 @@ async function getLiveLiquidationRows(periodId: string, technicianIds?: string[]
       })()
     : "";
 
-  const { rows } = await dbQuery(
+  const { rows } = await query(
     `SELECT
         COALESCE(li.id::text, 'fallback:' || a.id::text || ':' || p.id::text || ':' || pl.id::text) AS id,
         a.id AS actividad_id,
@@ -1403,15 +1462,9 @@ async function getLiveLiquidationRows(periodId: string, technicianIds?: string[]
         ) ELSE 0 END AS porcentaje_descuento_tardanza,
         CASE
           WHEN li.estado IN ('anulado', 'rechazado') THEN 'anulado'
-          WHEN li.estado IN ('aprobado', 'pagado')
-            OR EXISTS (
-              SELECT 1 FROM public.actividades_operativas_aprobaciones ap
-               WHERE ap.actividad_id = a.id AND ap.participante_id = p.id AND ap.estado = 'aprobada'
-            )
-            OR EXISTS (
-              SELECT 1 FROM public.actividades_operativas_aprobaciones ap
-               WHERE ap.actividad_id = a.id AND ap.participante_id IS NULL AND ap.estado = 'aprobada'
-            ) THEN 'aprobado'
+          WHEN li.estado IN ('aprobado', 'pagado') THEN 'aprobado'
+          WHEN (${activityApprovalStateSql("a", "p")}) = 'aprobado' THEN 'aprobado'
+          WHEN (${activityApprovalStateSql("a", "p")}) = 'rechazado' THEN 'anulado'
           ELSE 'pendiente'
         END AS estado_liquidacion,
         ${carryExpression} AS es_arrastre,
@@ -1438,7 +1491,16 @@ async function getLiveLiquidationRows(periodId: string, technicianIds?: string[]
           AND r.descuento_aplicado = true
      ) attendance_discount ON true
     WHERE a.estado NOT IN ('cancelada', 'rechazada')
-      AND (a.fecha_operacion BETWEEN pl.fecha_inicio AND pl.fecha_fin OR ${periodMembershipExpression} OR ${carryExpression})
+      AND (
+        li.id IS NOT NULL
+        OR (
+          a.fecha_operacion BETWEEN pl.fecha_inicio AND pl.fecha_fin
+          AND NOT EXISTS (
+            SELECT 1 FROM public.liquidacion_items lx
+             WHERE lx.actividad_id = a.id AND lx.participante_id = p.id
+          )
+        )
+      )
       ${scope}
     ORDER BY a.fecha_operacion DESC, COALESCE(li.created_at, a.created_at) DESC, p.id` ,
     values,
@@ -1465,9 +1527,12 @@ function isMissingLeaderExtraConfiguration(error: unknown) {
   return candidate?.code === "42P01" || message.includes("acumulacion_lideres");
 }
 
-async function getLeaderExtraConfigurations(periodId: string): Promise<Map<string, LeaderExtraConfiguration>> {
+async function getLeaderExtraConfigurations(
+  periodId: string,
+  query: (sql: string, params: unknown[]) => Promise<{ rows: any[] }> = dbQuery,
+): Promise<Map<string, LeaderExtraConfiguration>> {
   try {
-    const { rows } = await dbQuery(
+    const { rows } = await query(
       `SELECT lider_id, porcentaje_extra_lider_aplicado, extra_lider_activo,
               COALESCE(tecnicos_excluidos_extra_ids, '{}'::uuid[]) AS tecnicos_excluidos_extra_ids
          FROM public.acumulacion_lideres
@@ -1652,20 +1717,39 @@ async function freezeLiquidationPeriod(periodId: string) {
     );
     const extraPercentage = Math.max(0, Math.min(100, number(configRows[0]?.porcentaje_extra_lider)));
     const extraActive = Boolean(configRows[0]?.extra_lider_activo);
-    const freezePercentageSql = "COALESCE(p.porcentaje, li.porcentaje, 0)";
-    const freezeBaseSql = "COALESCE(p.valor_base, li.valor_base, a.valor_base, 0)";
-    const freezeGrossSql = `ROUND(COALESCE(a.valor_aplicado, 0) * ${freezePercentageSql} / 100, 2)`;
-    const freezeDiscountPercentageSql = "COALESCE(li.porcentaje_descuento_tardanza, 0)";
-    const freezeNetSql = `CASE
-      WHEN a.tipo <> 'recorrido' AND ${freezeDiscountPercentageSql} > 0
-        THEN ROUND(${freezeGrossSql} * (1 - ${freezeDiscountPercentageSql} / 100), 2)
-      ELSE ${freezeGrossSql}
-    END`;
-    const freezeDiscountSql = `CASE
-      WHEN a.tipo <> 'recorrido' AND ${freezeDiscountPercentageSql} > 0
-        THEN ROUND(${freezeGrossSql} * ${freezeDiscountPercentageSql} / 100, 2)
-      ELSE COALESCE(li.descuento_tardanza, 0)
-    END`;
+    const txQuery = (sql: string, params: unknown[]) => client.query(sql, params);
+    const leaderExtraConfigs = await getLeaderExtraConfigurations(period.id, txQuery);
+    const lines = await getLiveLiquidationRows(period.id, null, txQuery);
+    const snapshotPayload = lines.map((line) => {
+      const rawId = String(line.id || "");
+      const leaderConfig = (line.grupo_lider_id ? leaderExtraConfigs.get(String(line.grupo_lider_id)) : undefined)
+        ?? leaderExtraConfigs.get(String(line.tecnico_id));
+      return {
+        li_id: rawId.startsWith("fallback:") ? "" : rawId,
+        actividad_id: line.actividad_id,
+        participante_id: line.participante_id,
+        tecnico_id: line.tecnico_id,
+        cliente_id: line.cliente_id || null,
+        sede_id: line.sede_id || null,
+        grupo_id: line.grupo_id || null,
+        grupo_lider_id: line.grupo_lider_id || null,
+        codigo: line.codigo || null,
+        fecha_operacion: dateOnly(line.fecha_operacion),
+        tipo: line.tipo,
+        descripcion: String(line.descripcion || ""),
+        sede_nombre: line.sede_nombre || null,
+        porcentaje: number(line.porcentaje),
+        valor_base: number(line.valor_base),
+        valor_ganado: number(line.valor_ganado),
+        valor_ganado_original: number(line.valor_ganado_original),
+        descuento_tardanza: number(line.descuento_tardanza),
+        porcentaje_descuento_tardanza: number(line.porcentaje_descuento_tardanza),
+        estado: String(line.estado_liquidacion || "pendiente"),
+        extra_pct: leaderConfig ? leaderConfig.percentage : extraPercentage,
+        extra_activo: leaderConfig ? leaderConfig.active : extraActive,
+        es_arrastre: Boolean(line.es_arrastre),
+      };
+    });
 
     const { rows: snapshotRows } = await client.query(
       `INSERT INTO public.liquidacion_periodo_items (
@@ -1676,40 +1760,21 @@ async function freezeLiquidationPeriod(periodId: string) {
           porcentaje_descuento_tardanza, estado, extra_lider_porcentaje,
           extra_lider_activo, es_arrastre, fecha_snapshot
        )
-       SELECT
-          $1, li.id, a.id, p.id, p.tecnico_id,
-          a.cliente_id, a.sede_id, a.grupo_id, g.lider_id, a.codigo,
-          a.fecha_operacion, a.tipo, a.descripcion, s.nombre,
-          ${freezePercentageSql},
-          ${freezeBaseSql},
-          ${freezeNetSql},
-          ${freezeGrossSql},
-          ${freezeDiscountSql}, ${freezeDiscountPercentageSql},
-          CASE
-            WHEN li.estado IN ('anulado', 'rechazado') THEN 'anulado'
-            WHEN li.estado IN ('aprobado', 'pagado')
-              OR EXISTS (
-                SELECT 1 FROM public.actividades_operativas_aprobaciones ap
-                 WHERE ap.actividad_id = a.id AND ap.participante_id = p.id AND ap.estado = 'aprobada'
-              )
-              OR EXISTS (
-                SELECT 1 FROM public.actividades_operativas_aprobaciones ap
-                 WHERE ap.actividad_id = a.id AND ap.participante_id IS NULL AND ap.estado = 'aprobada'
-              ) THEN 'aprobado'
-            ELSE 'pendiente'
-          END,
-          $2, $3, COALESCE(li.es_arrastre, false), clock_timestamp()
-         FROM public.actividades_operativas a
-         JOIN public.actividades_operativas_participantes p ON p.actividad_id = a.id
-         LEFT JOIN public.liquidacion_items li
-           ON li.periodo_id = $1 AND li.actividad_id = a.id AND li.participante_id = p.id
-         LEFT JOIN public.grupos_trabajo g ON g.id = a.grupo_id
-         LEFT JOIN public.cliente_sedes s ON s.id = a.sede_id
-        WHERE a.estado NOT IN ('cancelada', 'rechazada')
-          AND (a.fecha_operacion BETWEEN $4 AND $5 OR COALESCE(li.es_arrastre, false))
+       SELECT $1, NULLIF(x.li_id, '')::uuid, x.actividad_id, x.participante_id, x.tecnico_id,
+              x.cliente_id, x.sede_id, x.grupo_id, x.grupo_lider_id, x.codigo,
+              x.fecha_operacion, x.tipo, x.descripcion, x.sede_nombre, x.porcentaje,
+              x.valor_base, x.valor_ganado, x.valor_ganado_original, x.descuento_tardanza,
+              x.porcentaje_descuento_tardanza, x.estado, x.extra_pct, x.extra_activo,
+              x.es_arrastre, clock_timestamp()
+         FROM jsonb_to_recordset($2::jsonb) AS x(
+              li_id text, actividad_id uuid, participante_id uuid, tecnico_id uuid, cliente_id uuid, sede_id uuid,
+              grupo_id uuid, grupo_lider_id uuid, codigo text, fecha_operacion date, tipo text, descripcion text,
+              sede_nombre text, porcentaje numeric, valor_base numeric, valor_ganado numeric,
+              valor_ganado_original numeric, descuento_tardanza numeric, porcentaje_descuento_tardanza numeric,
+              estado text, extra_pct numeric, extra_activo boolean, es_arrastre boolean)
        ON CONFLICT (periodo_id, actividad_id, participante_id) DO NOTHING
        RETURNING id`,
-      [period.id, extraPercentage, extraActive, period.fecha_inicio, period.fecha_fin],
+      [period.id, JSON.stringify(snapshotPayload)],
     );
 
     const { rows: nextPeriods } = await client.query(
@@ -1997,17 +2062,20 @@ async function exportReportRows(payload: Payload = {}) {
         return { startDate: dateOnly(rows[0].fecha_inicio), endDate: dateOnly(rows[0].fecha_fin) };
       })()
     : { startDate: dateOnly(payload.startDate), endDate: dateOnly(payload.endDate) };
-  const sourceRows = await activityRows({
-    ...payload,
-    startDate: range.startDate || undefined,
-    endDate: range.endDate || undefined,
-    limit: undefined,
-    offset: undefined,
-  });
+  const [sourceRows, liquidationLines] = await Promise.all([
+    activityRows({
+      ...payload,
+      startDate: range.startDate || undefined,
+      endDate: range.endDate || undefined,
+      limit: undefined,
+      offset: undefined,
+    }),
+    loadPeriodLiquidationMap(payload.periodoId),
+  ]);
   // Exportes financieros y operativos representan una actividad una sola vez.
   // Los participantes siguen disponibles dentro de la fila, pero no generan
   // una segunda línea del mismo reporte.
-  const items = sourceRows.map((row) => mapReport(row, jsonArray(row.participantes)[0], 0));
+  const items = sourceRows.map((row) => mapReport(row, jsonArray(row.participantes)[0], 0, liquidationLines));
   return {
     startDate: range.startDate || "",
     endDate: range.endDate || "",
@@ -2269,6 +2337,199 @@ async function deleteGroup(payload: Payload) {
 
 async function requireAdmin(user: UserContext) {
   if (!["admin", "supervisor"].includes(user.rol)) throw new Error("No tienes permisos para esta operación.");
+}
+
+async function lockActivity(client: any, activityId: string) {
+  const { rows } = await client.query(
+    `SELECT a.id, a.tipo, a.estado, a.grupo_id, a.fecha_operacion, g.lider_id
+       FROM public.actividades_operativas a
+       LEFT JOIN public.grupos_trabajo g ON g.id = a.grupo_id
+      WHERE a.id = $1
+      FOR UPDATE OF a`,
+    [activityId],
+  );
+  if (!rows[0]) throw new Error("No se encontró la actividad.");
+  return rows[0];
+}
+
+/**
+ * Resuelve un revisor válido para `actividades_operativas_aprobaciones` según
+ * `trg_validate_approval_reviewer`: debe ser el líder del grupo de la actividad
+ * o un usuario con rol `admin` o `supervisor`. Nunca devuelve un técnico raso
+ * cuando el grupo no tiene líder asignado.
+ */
+async function resolveApprovalReviewerId(
+  client: any,
+  activityGroupId: string | null | undefined,
+  fallbackUser: UserContext,
+): Promise<string> {
+  if (activityGroupId) {
+    const { rows: groupRows } = await client.query(
+      `SELECT g.lider_id, u.estado
+         FROM public.grupos_trabajo g
+         LEFT JOIN public.usuarios u ON u.id = g.lider_id
+        WHERE g.id = $1`,
+      [activityGroupId],
+    );
+    if (groupRows[0]?.lider_id && groupRows[0]?.estado === "activo") {
+      return String(groupRows[0].lider_id);
+    }
+  }
+  if (["admin", "supervisor"].includes(fallbackUser.rol)) {
+    return fallbackUser.id;
+  }
+  const { rows: fallbackRows } = await client.query(
+    `SELECT id
+       FROM public.usuarios
+      WHERE estado = 'activo' AND rol IN ('admin', 'supervisor')
+      ORDER BY (rol = 'admin') DESC, created_at ASC
+      LIMIT 1`,
+  );
+  if (fallbackRows[0]?.id) {
+    return String(fallbackRows[0].id);
+  }
+  throw new Error("El grupo no tiene líder activo asignado y no existe un administrador o supervisor activo para asignar la revisión.");
+}
+
+function activityApprovalStateSql(a = "a", p = "p") {
+  // Recorrido: decide la aprobación del propio participante.
+  // Actividad grupal, visita y mantenimiento: decide la actividad completa.
+  return `CASE
+    WHEN EXISTS (SELECT 1 FROM public.actividades_operativas_aprobaciones apx
+                  WHERE apx.actividad_id = ${a}.id AND apx.estado = 'rechazada'
+                    AND (${a}.tipo <> 'recorrido' OR apx.participante_id = ${p}.id)) THEN 'rechazado'
+    WHEN EXISTS (SELECT 1 FROM public.actividades_operativas_aprobaciones apx
+                  WHERE apx.actividad_id = ${a}.id AND apx.estado = 'aprobada'
+                    AND (${a}.tipo <> 'recorrido' OR apx.participante_id = ${p}.id OR apx.participante_id IS NULL)) THEN 'aprobado'
+    ELSE 'pendiente' END`;
+}
+
+function attendanceDiscountSql(p = "p", pl = "pl") {
+  return `LEAST(100, COALESCE((
+    SELECT MAX(r.porcentaje_descuento) FROM public.registros_asistencia r
+     WHERE r.usuario_id = ${p}.tecnico_id
+       AND r.fecha BETWEEN ${pl}.fecha_inicio AND ${pl}.fecha_fin
+       AND r.descuento_aplicado = true), 0))`;
+}
+
+async function ensureLiquidationItemsForActivity(client: any, activityId: string) {
+  await client.query(
+    `INSERT INTO public.liquidacion_items
+       (periodo_id, actividad_id, participante_id, tecnico_id, fecha_operacion, tipo, porcentaje,
+        valor_base, valor_ganado_original, descuento_tardanza, porcentaje_descuento_tardanza,
+        valor_ganado, estado, descripcion_snapshot, sede_snapshot)
+     SELECT x.periodo_id, x.actividad_id, x.participante_id, x.tecnico_id, x.fecha_operacion, x.tipo,
+            x.porcentaje, x.valor_base, x.bruto, ROUND(x.bruto * x.pct / 100, 2), x.pct,
+            ROUND(x.bruto * (1 - x.pct / 100), 2),
+            CASE x.aprobacion WHEN 'aprobado' THEN 'aprobado' WHEN 'rechazado' THEN 'anulado' ELSE 'pendiente' END,
+            x.descripcion, x.sede
+       FROM (
+         SELECT pl.id AS periodo_id, a.id AS actividad_id, p.id AS participante_id, p.tecnico_id,
+                a.fecha_operacion, a.tipo, p.porcentaje, p.valor_base, a.descripcion, s.nombre AS sede,
+                ROUND(a.valor_aplicado * p.porcentaje / 100, 2) AS bruto,
+                CASE WHEN a.tipo = 'recorrido' THEN 0 ELSE ${attendanceDiscountSql("p", "pl")} END AS pct,
+                ${activityApprovalStateSql("a", "p")} AS aprobacion
+           FROM public.actividades_operativas a
+           JOIN public.periodos_liquidacion pl
+             ON pl.estado = 'abierto' AND a.fecha_operacion BETWEEN pl.fecha_inicio AND pl.fecha_fin
+           JOIN public.actividades_operativas_participantes p ON p.actividad_id = a.id
+           LEFT JOIN public.cliente_sedes s ON s.id = a.sede_id
+          WHERE a.id = $1
+            AND a.estado NOT IN ('cancelada', 'rechazada')
+            AND NOT EXISTS (SELECT 1 FROM public.liquidacion_items li
+                             WHERE li.actividad_id = a.id AND li.participante_id = p.id)
+       ) x
+     ON CONFLICT (periodo_id, actividad_id, participante_id) DO NOTHING`,
+    [activityId],
+  );
+}
+
+async function setOpenLiquidationState(
+  client: any,
+  activityId: string,
+  state: "aprobada" | "rechazada" | "pendiente",
+  participantIds?: string[],
+) {
+  await client.query(
+    `UPDATE public.liquidacion_items li
+        SET estado = CASE WHEN $2 = 'aprobada' THEN 'aprobado' WHEN $2 = 'rechazada' THEN 'anulado' ELSE 'pendiente' END,
+            updated_at = clock_timestamp()
+      WHERE li.actividad_id = $1
+        AND li.estado <> 'pagado'
+        AND li.periodo_id IN (SELECT id FROM public.periodos_liquidacion WHERE estado = 'abierto')
+        AND ($3::uuid[] IS NULL OR li.participante_id = ANY($3::uuid[]))`,
+    [activityId, state, participantIds && participantIds.length ? participantIds : null],
+  );
+}
+
+async function voidOpenLiquidationItems(client: any, activityIds: string[]) {
+  if (!activityIds.length) return;
+  await client.query(
+    `UPDATE public.liquidacion_items
+        SET estado = 'anulado', updated_at = clock_timestamp()
+      WHERE actividad_id = ANY($1::uuid[]) AND estado <> 'pagado'
+        AND periodo_id IN (SELECT id FROM public.periodos_liquidacion WHERE estado = 'abierto')`,
+    [activityIds],
+  );
+}
+
+async function alignActivityLiquidationValues(client: any, activityId: string) {
+  await client.query(
+    `UPDATE public.actividades_operativas_participantes p
+        SET valor_ganado = ROUND(a.valor_aplicado * p.porcentaje / 100, 2), updated_at = clock_timestamp()
+       FROM public.actividades_operativas a
+      WHERE a.id = p.actividad_id AND a.id = $1
+        AND ABS(p.valor_ganado - ROUND(a.valor_aplicado * p.porcentaje / 100, 2)) > 0.005`,
+    [activityId],
+  );
+  await client.query(
+    `UPDATE public.liquidacion_items li
+        SET porcentaje = p.porcentaje,
+            valor_ganado_original = ROUND(a.valor_aplicado * p.porcentaje / 100, 2),
+            descuento_tardanza = ROUND(
+              ROUND(a.valor_aplicado * p.porcentaje / 100, 2)
+              * CASE WHEN a.tipo = 'recorrido' THEN 0 ELSE COALESCE(li.porcentaje_descuento_tardanza, 0) END / 100,
+              2
+            ),
+            valor_ganado = ROUND(
+              ROUND(a.valor_aplicado * p.porcentaje / 100, 2)
+              * (1 - CASE WHEN a.tipo = 'recorrido' THEN 0 ELSE COALESCE(li.porcentaje_descuento_tardanza, 0) END / 100),
+              2
+            ),
+            updated_at = clock_timestamp()
+       FROM public.actividades_operativas a, public.actividades_operativas_participantes p, public.periodos_liquidacion pl
+      WHERE li.actividad_id = $1 AND a.id = li.actividad_id AND p.id = li.participante_id
+        AND pl.id = li.periodo_id AND pl.estado = 'abierto'`,
+    [activityId],
+  );
+}
+
+async function assertContiguousPeriod(fechaInicio: string) {
+  const start = dateOnly(fechaInicio);
+  if (!start) throw new Error("Indica la fecha de inicio del período.");
+  const { rows } = await dbQuery(
+    `SELECT MAX(fecha_fin) AS fin FROM public.periodos_liquidacion WHERE fecha_fin < $1::date`,
+    [start],
+  );
+  const previousEnd = dateOnly(rows[0]?.fin);
+  if (!previousEnd) return; // primer período
+  const { rows: expected } = await dbQuery("SELECT ($1::date + 1)::date AS d", [previousEnd]);
+  const expectedStart = dateOnly(expected[0]?.d);
+  if (expectedStart !== start) {
+    throw new Error(`El período debe empezar el ${expectedStart} para no dejar días sin liquidar.`);
+  }
+}
+
+async function assertNextPeriodExists(periodId: string) {
+  const { rows } = await dbQuery(
+    `SELECT EXISTS (
+       SELECT 1 FROM public.periodos_liquidacion n, public.periodos_liquidacion p
+        WHERE p.id = $1 AND n.fecha_inicio = p.fecha_fin + 1) AS ok`,
+    [periodId],
+  );
+  if (!rows[0]?.ok) {
+    throw new Error("Crea primero el período siguiente. Sin él, lo pendiente no se traslada y quedan días sin período.");
+  }
 }
 
 type MaintenanceParticipantInput = {
@@ -3747,12 +4008,32 @@ async function execute(action: string, payload: Payload, user: UserContext): Pro
     case "dashboard.metrics": { await requireAdmin(user); return dashboardMetrics(payload); }
 
     case "periods.list": return (await periodRows()).map(mapPeriod);
-    case "periods.create": { await requireAdmin(user); const { rows } = await dbQuery("INSERT INTO public.periodos_liquidacion (fecha_inicio, fecha_fin, estado, fecha_cierre) VALUES ($1,$2,$3,$4) RETURNING *", [payload.fechaInicio, payload.fechaFin, payload.estado || "abierto", payload.estado === "cerrado" ? new Date().toISOString() : null]); return mapPeriod(rows[0]); }
-    case "periods.update": { await requireAdmin(user); const { rows } = await dbQuery("UPDATE public.periodos_liquidacion SET fecha_inicio = COALESCE($2,fecha_inicio), fecha_fin = COALESCE($3,fecha_fin), estado = COALESCE($4,estado), fecha_cierre = CASE WHEN $4 = 'cerrado' THEN COALESCE(fecha_cierre,clock_timestamp()) WHEN $4 = 'abierto' THEN NULL ELSE fecha_cierre END, updated_at = clock_timestamp() WHERE id = $1 RETURNING *", [payload.id, payload.fechaInicio, payload.fechaFin, payload.estado]); return mapPeriod(rows[0]); }
+    case "periods.create": {
+      await requireAdmin(user);
+      await assertContiguousPeriod(String(payload.fechaInicio || ""));
+      const { rows } = await dbQuery(
+        "INSERT INTO public.periodos_liquidacion (fecha_inicio, fecha_fin, estado, fecha_cierre) VALUES ($1,$2,'abierto',NULL) RETURNING *",
+        [payload.fechaInicio, payload.fechaFin],
+      );
+      return mapPeriod(rows[0]);
+    }
+    case "periods.update": {
+      await requireAdmin(user);
+      if (payload.estado === "cerrado") {
+        throw new Error("Para cerrar un período usa Cerrar período.");
+      }
+      const { rows } = await dbQuery(
+        "UPDATE public.periodos_liquidacion SET fecha_inicio = COALESCE($2,fecha_inicio), fecha_fin = COALESCE($3,fecha_fin), estado = COALESCE($4,estado), fecha_cierre = CASE WHEN $4 = 'abierto' THEN NULL ELSE fecha_cierre END, updated_at = clock_timestamp() WHERE id = $1 RETURNING *",
+        [payload.id, payload.fechaInicio, payload.fechaFin, payload.estado],
+      );
+      return mapPeriod(rows[0]);
+    }
     case "periods.close": {
       await requireAdmin(user);
-      await freezeLiquidationPeriod(String(payload.id || ""));
-      const { rows } = await dbQuery("SELECT * FROM public.periodos_liquidacion WHERE id = $1", [payload.id]);
+      const periodId = String(payload.id || "");
+      await assertNextPeriodExists(periodId);
+      await freezeLiquidationPeriod(periodId);
+      const { rows } = await dbQuery("SELECT * FROM public.periodos_liquidacion WHERE id = $1", [periodId]);
       return mapPeriod(rows[0]);
     }
     case "periods.delete": { await requireAdmin(user); await dbQuery("DELETE FROM public.periodos_liquidacion WHERE id = $1", [payload.id]); return true; }
@@ -3993,9 +4274,10 @@ async function execute(action: string, payload: Payload, user: UserContext): Pro
       if (normalizedState === "ejecutado" && scheduledDate && scheduledDate > bogotaClock().date) {
         throw new Error(`Este mantenimiento estará disponible desde el ${scheduledDate}.`);
       }
+      const editable = isPrivileged;
+      const requestedMaintenanceCost = payload.costoTecnicoTotal === undefined ? null : Math.max(0, number(payload.costoTecnicoTotal));
       await withTransaction(async (client) => {
         if (payload.participantes !== undefined) await replaceMaintenanceParticipants(client, payload.id, payload, user.id);
-        const editable = isPrivileged;
         await client.query(
           `UPDATE public.mantenimientos_programados
               SET cliente_id = CASE WHEN $2::boolean THEN COALESCE($3, cliente_id) ELSE cliente_id END,
@@ -4014,9 +4296,42 @@ async function execute(action: string, payload: Payload, user: UserContext): Pro
                   costo_tecnico_presupuestado = CASE WHEN $2::boolean AND $14::numeric IS NOT NULL THEN GREATEST(0, $14::numeric) ELSE costo_tecnico_presupuestado END,
                   updated_at = clock_timestamp()
             WHERE id = $1`,
-          [payload.id, editable, payload.clienteId || null, payload.sedeId || null, scheduledDate, payload.horaProgramada || null, payload.tecnicoId || null, payload.grupoId || null, normalizedState || null, dateOnly(payload.fechaCierre) || null, payload.observaciones, payload.tipoPendiente || null, payload.descripcionPendiente || null, payload.costoTecnicoTotal === undefined ? null : Math.max(0, number(payload.costoTecnicoTotal))],
+          [payload.id, editable, payload.clienteId || null, payload.sedeId || null, scheduledDate, payload.horaProgramada || null, payload.tecnicoId || null, payload.grupoId || null, normalizedState || null, dateOnly(payload.fechaCierre) || null, payload.observaciones, payload.tipoPendiente || null, payload.descripcionPendiente || null, requestedMaintenanceCost],
         );
+        if (payload.participantes !== undefined) {
+          const { rows: linkedOpenActivities } = await client.query(
+            `SELECT am.actividad_id
+               FROM public.actividades_operativas_mantenimientos am
+               JOIN public.actividades_operativas a ON a.id = am.actividad_id
+               JOIN public.periodos_liquidacion pl
+                 ON a.fecha_operacion BETWEEN pl.fecha_inicio AND pl.fecha_fin
+                AND pl.estado = 'abierto'
+              WHERE am.mantenimiento_programado_id = $1
+                AND a.estado <> 'cancelada'`,
+            [payload.id],
+          );
+          for (const linked of linkedOpenActivities) {
+            await ensureMaintenanceActivityParticipants(client, linked.actividad_id, payload.id);
+            await ensureLiquidationItemsForActivity(client, linked.actividad_id);
+          }
+        }
       });
+      if (editable && requestedMaintenanceCost !== null && Math.abs(requestedMaintenanceCost - number(current.costo_tecnico_presupuestado)) > 0.005) {
+        const { rows: linkedOpenActivities } = await dbQuery(
+          `SELECT am.actividad_id
+             FROM public.actividades_operativas_mantenimientos am
+             JOIN public.actividades_operativas a ON a.id = am.actividad_id
+             JOIN public.periodos_liquidacion pl
+               ON a.fecha_operacion BETWEEN pl.fecha_inicio AND pl.fecha_fin
+              AND pl.estado = 'abierto'
+            WHERE am.mantenimiento_programado_id = $1
+              AND a.estado <> 'cancelada'`,
+          [payload.id],
+        );
+        for (const linked of linkedOpenActivities) {
+          await updateActivityValues({ id: linked.actividad_id, costoActividad: requestedMaintenanceCost });
+        }
+      }
       const { rows } = await dbQuery(`SELECT m.*, ${maintenanceScheduledDateSql()} AS fecha_programada_efectiva,
         cm.anio AS contrato_anio, cm.mes_inicio AS contrato_mes_inicio,
         cm.dia_inicio AS contrato_dia_inicio, cm.cantidad_mantenimientos AS contrato_cantidad_mantenimientos,
@@ -4092,7 +4407,7 @@ async function execute(action: string, payload: Payload, user: UserContext): Pro
     case "maintenances.submitParticipant": return submitMaintenanceParticipant(payload, user);
     case "activities.addParticipant": return addOperationalParticipant(payload, user);
     case "activities.update": return updateOperationalActivity(payload, user);
-    case "activities.finalize": return finalizeOperationalActivity(payload);
+    case "activities.finalize": return finalizeOperationalActivity(payload, user);
     case "activities.byCode": {
       const rows = await activityRows({});
       return rows.filter((row) => row.codigo === payload.codigo).map((row) => mapReport(row, jsonArray(row.participantes)[0], 0));
@@ -4101,11 +4416,19 @@ async function execute(action: string, payload: Payload, user: UserContext): Pro
     case "reports.page": return reportPageRows(payload);
     case "reports.export": return exportReportRows(payload);
     case "reports.approval": return updateApproval(payload, user);
-    case "reports.cost": return updateActivityValues(payload);
-    case "reports.clientCost": return updateActivityValues({ ...payload, clientCost: payload.value });
-    case "reports.activityBase": return updateActivityValues(payload);
+    case "reports.cost": { await requireAdmin(user); return updateActivityValues(payload); }
+    case "reports.clientCost": { await requireAdmin(user); return updateActivityValues({ ...payload, clientCost: payload.value }); }
+    case "reports.activityBase": { await requireAdmin(user); return updateActivityValues(payload); }
     case "reports.emailSent": return markReportEmail(payload);
-    case "reports.delete": { await requireAdmin(user); await dbQuery("UPDATE public.actividades_operativas SET estado = 'cancelada', updated_at = clock_timestamp() WHERE id = $1", [canonicalActivityId(payload.id)]); return true; }
+    case "reports.delete": {
+      await requireAdmin(user);
+      const activityId = canonicalActivityId(payload.id);
+      await withTransaction(async (client) => {
+        await client.query("UPDATE public.actividades_operativas SET estado = 'cancelada', updated_at = clock_timestamp() WHERE id = $1", [activityId]);
+        await voidOpenLiquidationItems(client, [activityId]);
+      });
+      return true;
+    }
     case "reports.batches": {
       const { rows } = await dbQuery("SELECT l.*, COALESCE((SELECT json_agg(lai.aprobacion_id) FROM public.lote_aprobacion_items lai WHERE lai.lote_id = l.id),'[]'::json) AS aprobaciones FROM public.lotes_aprobacion l ORDER BY l.cerrado_en DESC");
       return rows.map((row) => ({ id: row.id, liderId: row.lider_id, grupoId: row.grupo_id, periodoId: row.periodo_id, reportesAprobados: jsonArray(row.aprobaciones), fechaCierre: dateOnly(row.cerrado_en), costoLiderPorRevision: number(row.costo_por_revision), totalRevisiones: number(row.total_revisiones), totalCostoLider: number(row.total_costo) }));
@@ -4225,12 +4548,21 @@ async function execute(action: string, payload: Payload, user: UserContext): Pro
       return rows[0] ? mapArrival(rows[0]) : null;
     }
 
-    case "notifications.list": { const values: unknown[] = []; const filter = payload.usuarioId ? "WHERE usuario_id = $1" : ""; if (payload.usuarioId) values.push(payload.usuarioId); const { rows } = await dbQuery(`SELECT * FROM public.notificaciones ${filter} ORDER BY created_at DESC`, values); return rows.map(mapNotification); }
+    case "notifications.list": {
+      const isPrivileged = ["admin", "supervisor"].includes(user.rol);
+      const scopedUserId = isPrivileged ? payload.usuarioId : user.id;
+      const values: unknown[] = [];
+      const filter = scopedUserId ? "WHERE usuario_id = $1" : "";
+      if (scopedUserId) values.push(scopedUserId);
+      const { rows } = await dbQuery(`SELECT * FROM public.notificaciones ${filter} ORDER BY created_at DESC`, values);
+      return rows.map(mapNotification);
+    }
     case "notifications.create": { const { rows } = await dbQuery("INSERT INTO public.notificaciones (usuario_id, titulo, mensaje, tipo, metadata) VALUES ($1,$2,$3,$4,$5) RETURNING *", [payload.usuarioId, payload.titulo, payload.mensaje, payload.tipo === "mantenimiento" ? "mantenimiento" : payload.tipo === "liquidacion" ? "liquidacion" : payload.tipo === "aprobacion" ? "aprobacion" : payload.tipo === "visit" ? "visita" : payload.tipo === "attendance" ? "asistencia" : "general", payload.datos || {}]); return mapNotification(rows[0]); }
     case "notifications.bulk": { for (const item of jsonArray(payload.items)) await execute("notifications.create", item, user); return true; }
     case "notifications.read": { await dbQuery("UPDATE public.notificaciones SET leida_en = COALESCE(leida_en, clock_timestamp()) WHERE id = $1", [payload.id]); return true; }
 
     case "liquidation.periodEntries": {
+      await requireAdmin(user);
       const requestedPeriodId = String(payload.periodoId || "").trim();
       const { rows: periodRows } = requestedPeriodId
         ? await dbQuery("SELECT id FROM public.periodos_liquidacion WHERE id = $1", [requestedPeriodId])
@@ -4262,19 +4594,23 @@ async function execute(action: string, payload: Payload, user: UserContext): Pro
       return [...byActivity.values()];
     }
     case "liquidation.items": {
-      const rows = await getLiquidationRows(String(payload.periodoId || ""), [String(payload.usuarioId || user.id)]);
+      const isPrivileged = ["admin", "supervisor"].includes(user.rol);
+      const scopedUserId = isPrivileged ? String(payload.usuarioId || user.id) : user.id;
+      const rows = await getLiquidationRows(String(payload.periodoId || ""), [scopedUserId]);
       return rows
         .filter((row) => !["anulado", "rechazado"].includes(String(row.estado_liquidacion || row.estado || "")))
         .map((row) => ({ id: row.id, codigoRegistro: row.codigo, tecnicoId: row.tecnico_id, periodoId: row.periodo_id, nombreActividad: row.descripcion, edificio: row.sede_nombre || "", fecha: dateOnly(row.fecha_operacion) || "", porcentaje: number(row.porcentaje), valorBase: number(row.valor_base), valorGanado: number(row.valor_ganado), valorGanadoOriginal: number(row.valor_ganado_original), descuentoTardanzaAplicado: number(row.descuento_tardanza), porcentajeDescuentoTardanzaAplicado: number(row.porcentaje_descuento_tardanza), tipo: row.tipo, estado: row.estado_liquidacion || row.estado || "pendiente", referenciaId: row.actividad_id, fechaCreacion: dateOnly(row.created_at) || "" }));
     }
     case "liquidation.summary": {
-      const canonical = await canonicalLiquidationSummary({ periodoId: payload.periodoId }, user, [String(payload.usuarioId || user.id)]);
+      const isPrivileged = ["admin", "supervisor"].includes(user.rol);
+      const scopedUserId = isPrivileged ? String(payload.usuarioId || user.id) : user.id;
+      const canonical = await canonicalLiquidationSummary({ periodoId: payload.periodoId }, user, [scopedUserId]);
       const row = canonical.technicians[0] || {};
       const approved = number(row.totalAprobado);
       const discounts = number(row.descuentoValor);
       const { rows: periodRows } = await dbQuery("SELECT fecha_inicio, fecha_fin FROM public.periodos_liquidacion WHERE id = $1", [payload.periodoId]);
       const { rows: tardinessRows } = periodRows[0]
-        ? await dbQuery("SELECT fecha, porcentaje_descuento, minutos_retraso, razon_tardanza FROM public.registros_asistencia WHERE usuario_id = $1 AND fecha BETWEEN $2 AND $3 AND descuento_aplicado = true AND estado_entrada = 'tarde' ORDER BY fecha", [payload.usuarioId || user.id, periodRows[0].fecha_inicio, periodRows[0].fecha_fin])
+        ? await dbQuery("SELECT fecha, porcentaje_descuento, minutos_retraso, razon_tardanza FROM public.registros_asistencia WHERE usuario_id = $1 AND fecha BETWEEN $2 AND $3 AND descuento_aplicado = true AND COALESCE(porcentaje_descuento, 0) > 0 ORDER BY fecha", [scopedUserId, periodRows[0].fecha_inicio, periodRows[0].fecha_fin])
         : { rows: [] };
       const tardinessPercentage = Math.min(100, tardinessRows.reduce((max, item) => Math.max(max, number(item.porcentaje_descuento)), 0));
       return {
@@ -4296,10 +4632,12 @@ async function execute(action: string, payload: Payload, user: UserContext): Pro
     }
     case "liquidation.periodSummary": { return canonicalLiquidationSummary(payload, user); }
     case "liquidation.leader": {
-      return getLeaderLiquidationSummary(payload.liderId || user.id, payload.periodoId);
+      const isPrivileged = ["admin", "supervisor"].includes(user.rol);
+      const scopedLeaderId = isPrivileged ? String(payload.liderId || user.id) : user.id;
+      return getLeaderLiquidationSummary(scopedLeaderId, payload.periodoId);
     }
-    case "cleanup.preview": return cleanupPreview(payload);
-    case "cleanup.execute": return cleanupExecute(payload);
+    case "cleanup.preview": { await requireAdmin(user); return cleanupPreview(payload); }
+    case "cleanup.execute": { await requireAdmin(user); return cleanupExecute(payload); }
     default: throw new Error(`Operación de datos no soportada: ${action}`);
   }
 }
@@ -5319,28 +5657,7 @@ async function submitMaintenanceParticipant(payload: Payload, user: UserContext)
     const currentParticipant = activityParticipants.find((row: any) => String(row.tecnico_id) === String(user.id)) || activityParticipants[0];
     if (!currentParticipant) throw new Error("No se pudo crear el participante del reporte.");
 
-    const { rows: reportGroupRows } = await client.query("SELECT lider_id FROM public.grupos_trabajo WHERE id = $1", [reportGroupId]);
-    const leaderId = reportGroupRows[0]?.lider_id || maintenance.mantenimiento_lider_id || user.id;
-
-    const periodDate = executionDate;
-    const { rows: periodRows } = await client.query(
-      `SELECT id FROM public.periodos_liquidacion
-        WHERE fecha_inicio <= $1::date AND fecha_fin >= $1::date
-        ORDER BY fecha_inicio DESC LIMIT 1`,
-      [periodDate],
-    );
-    if (periodRows[0]) {
-      for (const item of activityParticipants) {
-        await client.query(
-          `INSERT INTO public.liquidacion_items
-            (periodo_id, actividad_id, participante_id, tecnico_id, fecha_operacion, tipo, porcentaje,
-             valor_base, valor_ganado, valor_ganado_original, estado, descripcion_snapshot, sede_snapshot)
-           VALUES ($1,$2,$3,$4,$5,'mantenimiento',$6,$7,$8,$8,'pendiente',$9,$10)
-           ON CONFLICT (periodo_id, actividad_id, participante_id) DO NOTHING`,
-          [periodRows[0].id, activity.id, item.id, item.tecnico_id, periodDate, item.porcentaje, item.valor_base, item.valor_ganado, activity.descripcion, reportSedeId],
-        );
-      }
-    }
+    const leaderId = await resolveApprovalReviewerId(client, activity.grupo_id || reportGroupId, user);
 
     await client.query(
       `INSERT INTO public.actividades_operativas_entregas
@@ -5426,33 +5743,41 @@ async function submitMaintenanceParticipant(payload: Payload, user: UserContext)
       [activity.id, maintenanceId],
     );
     const complete = number(deliveryCount[0]?.total) > 0 && number(deliveryCount[0]?.enviados) >= number(deliveryCount[0]?.total);
-    const nextActivityState = complete ? "pendiente_aprobacion" : "en_progreso";
-    if (complete) {
+    const { rows: globalApprovalRows } = await client.query(
+      `SELECT id, estado
+         FROM public.actividades_operativas_aprobaciones
+        WHERE actividad_id = $1 AND participante_id IS NULL
+        ORDER BY updated_at DESC NULLS LAST, id DESC
+        LIMIT 1
+        FOR UPDATE`,
+      [activity.id],
+    );
+    const existingGlobalApproval = globalApprovalRows[0];
+    let globalApprovalState: "pendiente" | "aprobada" = "pendiente";
+    let reopenedFromRejection = false;
+
+    if (!existingGlobalApproval) {
       await client.query(
         `INSERT INTO public.actividades_operativas_aprobaciones
           (actividad_id, participante_id, revisor_id, estado)
-         SELECT $1, NULL, $2, 'pendiente'
-          WHERE NOT EXISTS (
-            SELECT 1
-              FROM public.actividades_operativas_aprobaciones
-             WHERE actividad_id = $1 AND participante_id IS NULL
-          )`,
+         VALUES ($1, NULL, $2, 'pendiente')`,
         [activity.id, leaderId],
       );
+      globalApprovalState = "pendiente";
+    } else if (existingGlobalApproval.estado === "rechazada") {
       await client.query(
         `UPDATE public.actividades_operativas_aprobaciones
-            SET estado = 'pendiente', revisado_en = NULL, updated_at = clock_timestamp()
-          WHERE actividad_id = $1 AND participante_id IS NULL`,
-        [activity.id],
+            SET revisor_id = $2, estado = 'pendiente', revisado_en = NULL, updated_at = clock_timestamp()
+          WHERE id = $1`,
+        [existingGlobalApproval.id, leaderId],
       );
-    } else {
-      await client.query(
-        `UPDATE public.actividades_operativas_aprobaciones
-            SET estado = 'pendiente', revisado_en = NULL, updated_at = clock_timestamp()
-          WHERE actividad_id = $1 AND participante_id IS NULL AND estado <> 'pendiente'`,
-        [activity.id],
-      );
+      globalApprovalState = "pendiente";
+      reopenedFromRejection = true;
+    } else if (existingGlobalApproval.estado === "aprobada") {
+      globalApprovalState = "aprobada";
     }
+
+    const nextActivityState = globalApprovalState === "aprobada" ? "aprobada" : "pendiente_aprobacion";
     await client.query(
       `UPDATE public.actividades_operativas
           SET estado = $2,
@@ -5462,6 +5787,10 @@ async function submitMaintenanceParticipant(payload: Payload, user: UserContext)
         WHERE id = $1`,
       [activity.id, nextActivityState, executionDate, JSON.stringify({ ultimaEntregaPorUsuario: user.id, ultimaEntregaEn: new Date().toISOString(), fechaProgramada: scheduledDate, extemporaneo: Boolean(scheduledDate && scheduledDate < executionDate) })],
     );
+    if (reopenedFromRejection) {
+      await setOpenLiquidationState(client, activity.id, "pendiente");
+    }
+    await ensureLiquidationItemsForActivity(client, activity.id);
     await client.query(
       `UPDATE public.mantenimientos_programados
           SET estado = CASE
@@ -5565,17 +5894,55 @@ async function updateActivityValues(payload: Payload) {
       ? number(payload.value)
       : null;
   const rawSharedParticipants = jsonArray(payload.participantOverrides || payload.sharedVisitParticipants)
-    .map((item) => ({
-      participantId: canonicalParticipantId(item.reportId || item.id)
-        || String(item.participantId || item.participanteId || "").trim()
-        || null,
-      percentage: item.percentage == null ? undefined : number(item.percentage),
-      amount: number(item.valorGanado ?? item.amount ?? item.valor_ganado),
-    }))
+    .map((item) => {
+      const rawAmount = item.valorGanado ?? item.amount ?? item.valor_ganado;
+      return {
+        participantId: canonicalParticipantId(item.reportId || item.id)
+          || String(item.participantId || item.participanteId || "").trim()
+          || null,
+        percentage: item.percentage == null ? undefined : number(item.percentage),
+        hasAmount: rawAmount !== undefined && rawAmount !== null,
+        amount: Math.max(0, roundCurrency(number(rawAmount))),
+      };
+    })
     .filter((item) => item.participantId);
-  const sharedParticipants = normalizePercentageRows(
-    rawSharedParticipants.map((item) => ({ ...item, porcentaje: item.percentage ?? 0 })),
-  ).map(({ porcentaje, ...item }) => ({ ...item, percentage: porcentaje }));
+  const sharedParticipants = (() => {
+    if (!rawSharedParticipants.length) return [];
+    const allHaveAmounts = rawSharedParticipants.every((item) => item.hasAmount);
+    const totalAmount = roundCurrency(rawSharedParticipants.reduce((sum, item) => sum + item.amount, 0));
+    if (allHaveAmounts && totalAmount > 0) {
+      let assignedPct = 0;
+      return rawSharedParticipants.map((item, index) => {
+        const pct = index === rawSharedParticipants.length - 1
+          ? roundCurrency(Math.max(0, 100 - assignedPct))
+          : roundCurrency((item.amount * 100) / totalAmount);
+        assignedPct = roundCurrency(assignedPct + pct);
+        return {
+          participantId: item.participantId,
+          percentage: pct,
+          amount: item.amount,
+        };
+      });
+    }
+    const normalizedByPct = normalizePercentageRows(
+      rawSharedParticipants.map((item) => ({ ...item, porcentaje: item.percentage ?? 0 })),
+    );
+    const targetTotal = technicalValue == null ? totalAmount : Math.max(0, roundCurrency(technicalValue));
+    let assignedAmount = 0;
+    return normalizedByPct.map(({ porcentaje, ...item }, index) => {
+      const derivedAmount = allHaveAmounts
+        ? item.amount
+        : index === normalizedByPct.length - 1
+          ? roundCurrency(Math.max(0, targetTotal - assignedAmount))
+          : roundCurrency(targetTotal * porcentaje / 100);
+      assignedAmount = roundCurrency(assignedAmount + derivedAmount);
+      return {
+        participantId: item.participantId,
+        percentage: porcentaje,
+        amount: derivedAmount,
+      };
+    });
+  })();
 
   const fields: string[] = [];
   const values: unknown[] = [];
@@ -5668,222 +6035,207 @@ async function updateActivityValues(payload: Payload) {
       }
     }
 
-    // Keep every live liquidation row for this activity aligned with the
-    // participant values just persisted. This also repairs an existing row
-    // that was left behind by an earlier partial save.
-    const { rows: participantsToSync } = await client.query(
-      `SELECT id, porcentaje, valor_ganado
-         FROM public.actividades_operativas_participantes
-        WHERE actividad_id = $1
-        ORDER BY created_at, id
-        FOR UPDATE`,
-      [id],
-    );
-    for (const participant of participantsToSync) {
-      await syncActivityParticipantValue(
-        client,
-        id,
-        participant.id,
-        number(participant.valor_ganado),
-        number(participant.porcentaje),
-      );
-    }
+    await alignActivityLiquidationValues(client, id);
+    await ensureLiquidationItemsForActivity(client, id);
 
     return true;
   });
 }
 
-async function updateMaintenanceApproval(activityId: string, state: "aprobada" | "rechazada" | "pendiente", comment: string | null, user: UserContext) {
-  return withTransaction(async (client) => {
-    const { rows: activityRows } = await client.query(
-      `SELECT a.id, a.tipo, a.grupo_id, g.lider_id, am.mantenimiento_programado_id
-         FROM public.actividades_operativas a
-         LEFT JOIN public.grupos_trabajo g ON g.id = a.grupo_id
-         LEFT JOIN public.actividades_operativas_mantenimientos am ON am.actividad_id = a.id
-        WHERE a.id = $1 AND a.tipo = 'mantenimiento'
-        FOR UPDATE OF a`,
-      [activityId],
-    );
-    const activity = activityRows[0];
-    if (!activity) throw new Error("No se encontró el mantenimiento para aprobar.");
+async function updateMaintenanceApprovalInTx(
+  client: any,
+  activityId: string,
+  state: "aprobada" | "rechazada" | "pendiente",
+  comment: string | null,
+  user: UserContext,
+) {
+  const { rows: activityRows } = await client.query(
+    `SELECT a.id, a.tipo, a.grupo_id, g.lider_id, am.mantenimiento_programado_id
+       FROM public.actividades_operativas a
+       LEFT JOIN public.grupos_trabajo g ON g.id = a.grupo_id
+       LEFT JOIN public.actividades_operativas_mantenimientos am ON am.actividad_id = a.id
+      WHERE a.id = $1 AND a.tipo = 'mantenimiento'
+      FOR UPDATE OF a`,
+    [activityId],
+  );
+  const activity = activityRows[0];
+  if (!activity) throw new Error("No se encontró el mantenimiento para aprobar.");
 
-    // Approval is an administrative action and may happen after only one
-    // technician has delivered. Materialize all assigned technicians with a
-    // valid split before saving the global approval; the missing delivery is
-    // intentionally not fabricated.
-    if (activity.mantenimiento_programado_id) {
-      await ensureMaintenanceActivityParticipants(client, activityId, activity.mantenimiento_programado_id);
-    }
+  // Approval is an administrative action and may happen after only one
+  // technician has delivered. Materialize all assigned technicians with a
+  // valid split before saving the global approval; the missing delivery is
+  // intentionally not fabricated.
+  if (activity.mantenimiento_programado_id) {
+    await ensureMaintenanceActivityParticipants(client, activityId, activity.mantenimiento_programado_id);
+  }
 
-    const reviewerId = user.id || activity.lider_id;
-    const { rows: existingApprovals } = await client.query(
-      `SELECT id, participante_id
-         FROM public.actividades_operativas_aprobaciones
-        WHERE actividad_id = $1
-        ORDER BY participante_id NULLS FIRST, updated_at DESC NULLS LAST, id`,
-      [activityId],
-    );
-    const existingGlobal = existingApprovals.find((item: any) => item.participante_id == null);
-    let globalApprovalId = existingGlobal?.id;
+  const reviewerId = user.id || activity.lider_id;
+  const { rows: existingApprovals } = await client.query(
+    `SELECT id, participante_id
+       FROM public.actividades_operativas_aprobaciones
+      WHERE actividad_id = $1
+      ORDER BY participante_id NULLS FIRST, updated_at DESC NULLS LAST, id`,
+    [activityId],
+  );
+  const existingGlobal = existingApprovals.find((item: any) => item.participante_id == null);
+  let globalApprovalId = existingGlobal?.id;
 
-    if (globalApprovalId) {
-      await client.query(
-        `UPDATE public.actividades_operativas_aprobaciones
-            SET revisor_id = $2,
-                estado = $3,
-                comentario = $4,
-                revisado_en = CASE WHEN $3 = 'pendiente' THEN NULL ELSE clock_timestamp() END,
-                updated_at = clock_timestamp()
-          WHERE id = $1`,
-        [globalApprovalId, reviewerId, state, comment],
-      );
-    } else {
-      const { rows } = await client.query(
-        `INSERT INTO public.actividades_operativas_aprobaciones
-          (actividad_id, participante_id, revisor_id, estado, comentario, revisado_en)
-         VALUES ($1, NULL, $2, $3, $4, CASE WHEN $3 = 'pendiente' THEN NULL ELSE clock_timestamp() END)
-         RETURNING id`,
-        [activityId, reviewerId, state, comment],
-      );
-      globalApprovalId = rows[0]?.id;
-    }
-
-    const legacyApprovalIds = existingApprovals
-      .filter((item: any) => item.participante_id != null && item.id !== globalApprovalId)
-      .map((item: any) => item.id);
-    if (legacyApprovalIds.length > 0 && globalApprovalId) {
-      await client.query(
-        `INSERT INTO public.lote_aprobacion_items (lote_id, aprobacion_id)
-         SELECT DISTINCT lote_id, $1::uuid
-           FROM public.lote_aprobacion_items
-          WHERE aprobacion_id = ANY($2::uuid[])
-         ON CONFLICT DO NOTHING`,
-        [globalApprovalId, legacyApprovalIds],
-      );
-      await client.query("DELETE FROM public.lote_aprobacion_items WHERE aprobacion_id = ANY($1::uuid[])", [legacyApprovalIds]);
-      await client.query("DELETE FROM public.actividades_operativas_aprobaciones WHERE id = ANY($1::uuid[])", [legacyApprovalIds]);
-    }
-
-    // Aprobar, rechazar o reabrir afecta solo a los técnicos que enviaron su entrega.
-    // Quien no ha enviado no queda aprobado ni pagado por la decisión sobre los demás.
-    // Si ninguna entrega tiene fecha de envío (registros heredados) se mantiene el
-    // comportamiento anterior sobre toda la actividad.
-    const sentDeliveryExists = `EXISTS (
-      SELECT 1 FROM public.actividades_operativas_entregas x
-       WHERE x.actividad_id = $1 AND x.enviado_en IS NOT NULL
-    )`;
+  if (globalApprovalId) {
     await client.query(
-      `UPDATE public.actividades_operativas_entregas
-          SET estado = $2, updated_at = clock_timestamp()
-        WHERE actividad_id = $1
-          AND (enviado_en IS NOT NULL OR NOT ${sentDeliveryExists})`,
-      [activityId, state === "aprobada" ? "aprobada" : state === "rechazada" ? "rechazada" : "enviada"],
-    );
-    await client.query(
-      `UPDATE public.actividades_operativas_participantes p
-          SET estado_reporte = $2, updated_at = clock_timestamp()
-        WHERE p.actividad_id = $1
-          AND (
-            EXISTS (SELECT 1 FROM public.actividades_operativas_entregas d
-                     WHERE d.actividad_id = p.actividad_id AND d.participante_id = p.id AND d.enviado_en IS NOT NULL)
-            OR NOT ${sentDeliveryExists}
-          )`,
-      [activityId, state === "aprobada" ? "aprobada" : state === "rechazada" ? "rechazada" : "enviada"],
-    );
-    await client.query(
-      `UPDATE public.liquidacion_items li
-          SET estado = CASE WHEN $2 = 'aprobada' THEN 'aprobado' WHEN $2 = 'rechazada' THEN 'anulado' ELSE 'pendiente' END,
+      `UPDATE public.actividades_operativas_aprobaciones
+          SET revisor_id = $2,
+              estado = $3,
+              comentario = $4,
+              revisado_en = CASE WHEN $3 = 'pendiente' THEN NULL ELSE clock_timestamp() END,
               updated_at = clock_timestamp()
-        WHERE li.actividad_id = $1
-          AND li.periodo_id IN (SELECT id FROM public.periodos_liquidacion WHERE estado = 'abierto')
-          AND (
-            EXISTS (SELECT 1 FROM public.actividades_operativas_entregas d
-                     WHERE d.actividad_id = li.actividad_id AND d.participante_id = li.participante_id AND d.enviado_en IS NOT NULL)
-            OR NOT ${sentDeliveryExists}
-          )`,
-      [activityId, state],
+        WHERE id = $1`,
+      [globalApprovalId, reviewerId, state, comment],
     );
-    // Con técnicos sin enviar, aprobar deja la actividad en curso hasta que todos entreguen.
-    await client.query(
-      `UPDATE public.actividades_operativas a
-          SET estado = CASE
-                WHEN $2 = 'aprobada' THEN
-                  CASE WHEN ${sentDeliveryExists.replace(/\$1/g, "a.id")}
-                        AND EXISTS (
-                          SELECT 1 FROM public.actividades_operativas_participantes p
-                           WHERE p.actividad_id = a.id
-                             AND NOT EXISTS (SELECT 1 FROM public.actividades_operativas_entregas d
-                                              WHERE d.actividad_id = a.id AND d.participante_id = p.id AND d.enviado_en IS NOT NULL))
-                       THEN a.estado ELSE 'aprobada' END
-                WHEN $2 = 'rechazada' THEN 'rechazada'
-                ELSE 'pendiente_aprobacion' END,
-              updated_at = clock_timestamp(), version = version + 1
-        WHERE a.id = $1`,
-      [activityId, state === "aprobada" ? "aprobada" : state === "rechazada" ? "rechazada" : "pendiente_aprobacion"],
+  } else {
+    const { rows } = await client.query(
+      `INSERT INTO public.actividades_operativas_aprobaciones
+        (actividad_id, participante_id, revisor_id, estado, comentario, revisado_en)
+       VALUES ($1, NULL, $2, $3, $4, CASE WHEN $3 = 'pendiente' THEN NULL ELSE clock_timestamp() END)
+       RETURNING id`,
+      [activityId, reviewerId, state, comment],
     );
+    globalApprovalId = rows[0]?.id;
+  }
 
-    return true;
-  });
+  const legacyApprovalIds = existingApprovals
+    .filter((item: any) => item.participante_id != null && item.id !== globalApprovalId)
+    .map((item: any) => item.id);
+  if (legacyApprovalIds.length > 0 && globalApprovalId) {
+    await client.query(
+      `INSERT INTO public.lote_aprobacion_items (lote_id, aprobacion_id)
+       SELECT DISTINCT lote_id, $1::uuid
+         FROM public.lote_aprobacion_items
+        WHERE aprobacion_id = ANY($2::uuid[])
+       ON CONFLICT DO NOTHING`,
+      [globalApprovalId, legacyApprovalIds],
+    );
+    await client.query("DELETE FROM public.lote_aprobacion_items WHERE aprobacion_id = ANY($1::uuid[])", [legacyApprovalIds]);
+    await client.query("DELETE FROM public.actividades_operativas_aprobaciones WHERE id = ANY($1::uuid[])", [legacyApprovalIds]);
+  }
+
+  const deliveryState = state === "aprobada" ? "aprobada" : state === "rechazada" ? "rechazada" : "enviada";
+  await client.query(
+    `UPDATE public.actividades_operativas_entregas
+        SET estado = $2, updated_at = clock_timestamp()
+      WHERE actividad_id = $1`,
+    [activityId, deliveryState],
+  );
+  await client.query(
+    `UPDATE public.actividades_operativas_participantes
+        SET estado_reporte = $2, updated_at = clock_timestamp()
+      WHERE actividad_id = $1`,
+    [activityId, deliveryState],
+  );
+  await setOpenLiquidationState(client, activityId, state);
+
+  const activityState = state === "aprobada"
+    ? "aprobada"
+    : state === "rechazada"
+      ? "rechazada"
+      : "pendiente_aprobacion";
+  await client.query(
+    `UPDATE public.actividades_operativas
+        SET estado = $2, updated_at = clock_timestamp(), version = version + 1
+      WHERE id = $1`,
+    [activityId, activityState],
+  );
+
+  if (state !== "rechazada") {
+    await ensureLiquidationItemsForActivity(client, activityId);
+  }
+
+  return true;
 }
 
 async function updateApproval(payload: Payload, user: UserContext) {
   const activityId = canonicalActivityId(payload.id || payload.actividadOperativaId);
-  const { rows: activityTypeRows } = await dbQuery("SELECT tipo FROM public.actividades_operativas WHERE id = $1", [activityId]);
-  if (activityTypeRows[0]?.tipo === "mantenimiento") {
-    const state = payload.estado === "aprobado" ? "aprobada" : payload.estado === "rechazado" ? "rechazada" : "pendiente";
-    return updateMaintenanceApproval(activityId, state, payload.comentario || null, user);
-  }
-  const participantId = payload.participanteId || canonicalParticipantId(payload.id);
-  const { rows: participantRows } = await dbQuery("SELECT id FROM public.actividades_operativas_participantes WHERE actividad_id = $1 AND ($2::uuid IS NULL OR id = $2::uuid) ORDER BY rol_participacion = 'principal' DESC LIMIT 1", [activityId, participantId || null]);
-  const participant = participantRows[0];
-  if (!participant) throw new Error("No se encontró el participante de la actividad.");
-  const state = payload.estado === "aprobado" ? "aprobada" : payload.estado === "rechazado" ? "rechazada" : "pendiente";
-  await dbQuery(
-    `INSERT INTO public.actividades_operativas_aprobaciones (actividad_id, participante_id, revisor_id, estado, comentario, revisado_en)
-     VALUES ($1,$2,$3,$4,$5,CASE WHEN $4 = 'pendiente' THEN NULL ELSE clock_timestamp() END)
-     ON CONFLICT (actividad_id, participante_id) DO UPDATE SET revisor_id=EXCLUDED.revisor_id, estado=EXCLUDED.estado, comentario=EXCLUDED.comentario, revisado_en=EXCLUDED.revisado_en, updated_at=clock_timestamp()`,
-    [activityId, participant.id, user.id, state, payload.comentario || null],
-  );
-  await dbQuery(
-    `UPDATE public.actividades_operativas_entregas
-        SET estado = $3, updated_at = clock_timestamp()
-      WHERE actividad_id = $1 AND participante_id = $2`,
-    [activityId, participant.id, state === "aprobada" ? "aprobada" : state === "rechazada" ? "rechazada" : "enviada"],
-  );
-  await dbQuery(
-    `UPDATE public.actividades_operativas_participantes
-        SET estado_reporte = $3, updated_at = clock_timestamp()
-      WHERE actividad_id = $1 AND id = $2`,
-    [activityId, participant.id, state === "aprobada" ? "aprobada" : state === "rechazada" ? "rechazada" : "enviada"],
-  );
-  const { rows: approvalSummary } = await dbQuery(
-    `SELECT COUNT(*)::int AS total,
-            COUNT(*) FILTER (WHERE ap.estado = 'aprobada')::int AS aprobadas,
-            COUNT(*) FILTER (WHERE ap.estado = 'rechazada')::int AS rechazadas
-       FROM public.actividades_operativas_participantes p
-       LEFT JOIN public.actividades_operativas_aprobaciones ap
-         ON ap.actividad_id = p.actividad_id AND ap.participante_id = p.id
-      WHERE p.actividad_id = $1`,
-    [activityId],
-  );
-  const totalApprovals = number(approvalSummary[0]?.total);
-  const approvedApprovals = number(approvalSummary[0]?.aprobadas);
-  const rejectedApprovals = number(approvalSummary[0]?.rechazadas);
-  const activityState = rejectedApprovals > 0
-    ? "rechazada"
-    : totalApprovals > 0 && approvedApprovals === totalApprovals
+  const state: "aprobada" | "rechazada" | "pendiente" = payload.estado === "aprobado"
+    ? "aprobada"
+    : payload.estado === "rechazado"
+      ? "rechazada"
+      : "pendiente";
+  const comment = payload.comentario || null;
+
+  return withTransaction(async (client) => {
+    const activity = await lockActivity(client, activityId);
+    if (activity.tipo === "mantenimiento") {
+      return updateMaintenanceApprovalInTx(client, activityId, state, comment, user);
+    }
+
+    const requestedParticipantId = payload.participanteId || canonicalParticipantId(payload.id);
+    const { rows: affectedParticipants } = activity.tipo === "recorrido"
+      ? await client.query(
+          `SELECT id
+             FROM public.actividades_operativas_participantes
+            WHERE actividad_id = $1 AND ($2::uuid IS NULL OR id = $2::uuid)
+            ORDER BY rol_participacion = 'principal' DESC
+            LIMIT 1`,
+          [activityId, requestedParticipantId || null],
+        )
+      : await client.query(
+          `SELECT id
+             FROM public.actividades_operativas_participantes
+            WHERE actividad_id = $1
+            ORDER BY rol_participacion = 'principal' DESC, created_at, id`,
+          [activityId],
+        );
+    if (!affectedParticipants.length) {
+      throw new Error("No se encontró el participante de la actividad.");
+    }
+
+    const affectedIds = affectedParticipants.map((participant: any) => String(participant.id));
+    const deliveryState = state === "aprobada" ? "aprobada" : state === "rechazada" ? "rechazada" : "enviada";
+
+    for (const participantId of affectedIds) {
+      await client.query(
+        `INSERT INTO public.actividades_operativas_aprobaciones (actividad_id, participante_id, revisor_id, estado, comentario, revisado_en)
+         VALUES ($1,$2,$3,$4,$5,CASE WHEN $4 = 'pendiente' THEN NULL ELSE clock_timestamp() END)
+         ON CONFLICT (actividad_id, participante_id) DO UPDATE SET
+           revisor_id = EXCLUDED.revisor_id,
+           estado = EXCLUDED.estado,
+           comentario = EXCLUDED.comentario,
+           revisado_en = EXCLUDED.revisado_en,
+           updated_at = clock_timestamp()`,
+        [activityId, participantId, user.id, state, comment],
+      );
+    }
+
+    await client.query(
+      `UPDATE public.actividades_operativas_entregas
+          SET estado = $3, updated_at = clock_timestamp()
+        WHERE actividad_id = $1 AND participante_id = ANY($2::uuid[])`,
+      [activityId, affectedIds, deliveryState],
+    );
+    await client.query(
+      `UPDATE public.actividades_operativas_participantes
+          SET estado_reporte = $3, updated_at = clock_timestamp()
+        WHERE actividad_id = $1 AND id = ANY($2::uuid[])`,
+      [activityId, affectedIds, deliveryState],
+    );
+
+    await setOpenLiquidationState(client, activityId, state, affectedIds);
+
+    const activityState = state === "aprobada"
       ? "aprobada"
-      : "pendiente_aprobacion";
-  await dbQuery("UPDATE public.actividades_operativas SET estado = $2, updated_at = clock_timestamp() WHERE id = $1", [activityId, activityState]);
-  await dbQuery(
-    `UPDATE public.liquidacion_items
-        SET estado = CASE WHEN $2 = 'aprobada' THEN 'aprobado' WHEN $2 = 'rechazada' THEN 'anulado' ELSE 'pendiente' END,
-            updated_at = clock_timestamp()
-      WHERE actividad_id = $1 AND participante_id = $3
-        AND periodo_id IN (SELECT id FROM public.periodos_liquidacion WHERE estado = 'abierto')`,
-    [activityId, state, participant.id],
-  );
-  return true;
+      : state === "rechazada"
+        ? "rechazada"
+        : "pendiente_aprobacion";
+    await client.query(
+      "UPDATE public.actividades_operativas SET estado = $2, updated_at = clock_timestamp(), version = version + 1 WHERE id = $1",
+      [activityId, activityState],
+    );
+
+    if (state !== "rechazada") {
+      await ensureLiquidationItemsForActivity(client, activityId);
+    }
+
+    return true;
+  });
 }
 
 async function markReportEmail(payload: Payload) {
@@ -5912,8 +6264,29 @@ async function createOperationalActivity(payload: Payload, user: UserContext) {
   const totalPercentage = participants.reduce((sum, item) => sum + number(item.porcentaje), 0);
   if (totalPercentage > 100.01 || (!payload.deferSubmission && Math.abs(totalPercentage - 100) > 0.01)) throw new Error("La suma de porcentajes de los participantes debe ser 100%.");
 
-  const valorBase = Math.max(0, number(payload.valorBase));
-  const valorAplicado = Math.max(0, number(payload.valorAplicado ?? valorBase));
+  let valorBase = Math.max(0, number(payload.valorBase));
+  let valorAplicado = Math.max(0, number(payload.valorAplicado ?? valorBase));
+  if (type === "actividad" && payload.catalogoActividadId) {
+    const operationDate = dateOnly(payload.fechaOperacion) || bogotaClock().date;
+    const { rows: catalogPriceRows } = await dbQuery(
+      `SELECT valor FROM public.catalogo_actividad_precios
+        WHERE actividad_id = $1 AND fecha_inicio <= $2::date
+          AND (fecha_fin IS NULL OR fecha_fin >= $2::date)
+        ORDER BY fecha_inicio DESC LIMIT 1`,
+      [payload.catalogoActividadId, operationDate],
+    );
+    if (catalogPriceRows[0] != null) {
+      const catalogPrice = Math.max(0, number(catalogPriceRows[0].valor));
+      const sentValorBase = valorBase;
+      if (Math.abs(catalogPrice - sentValorBase) > 0.01) {
+        const appliedMatchedSentBase = Math.abs(valorAplicado - sentValorBase) <= 0.01;
+        valorBase = catalogPrice;
+        if (appliedMatchedSentBase) {
+          valorAplicado = catalogPrice;
+        }
+      }
+    }
+  }
   const rawValorSugerido = payload.valorSugerido == null ? null : Number(payload.valorSugerido);
   if (rawValorSugerido !== null && (!Number.isFinite(rawValorSugerido) || rawValorSugerido < 0)) {
     throw new Error("El valor sugerido debe ser un número mayor o igual a cero.");
@@ -5967,8 +6340,7 @@ async function createOperationalActivity(payload: Payload, user: UserContext) {
       throw new Error("No tienes permiso para reportar actividades en este grupo.");
     }
 
-    const { rows: groupRowsForLeader } = await client.query("SELECT lider_id FROM public.grupos_trabajo WHERE id = $1", [grupoId]);
-    const leaderId = groupRowsForLeader[0]?.lider_id || user.id;
+    const leaderId = await resolveApprovalReviewerId(client, grupoId, user);
 
     const semanticFingerprint = await calculateSemanticFingerprint(client, payload, type, sedeId, grupoId);
     semanticFingerprintForRace = semanticFingerprint;
@@ -6039,10 +6411,10 @@ async function createOperationalActivity(payload: Payload, user: UserContext) {
     for (let index = 0; index < participants.length; index += 1) {
       const item = participants[index];
       const percentage = number(item.porcentaje);
-      const valueBase = Math.max(0, number(item.valorBase ?? valorBase));
-      const valueEarned = type === "recorrido"
-        ? Math.max(0, number(item.valorGanado ?? (valorAplicado * percentage / 100)))
-        : calculateLiquidationAmount(valorAplicado, percentage);
+      const valueBase = type === "actividad" && payload.catalogoActividadId
+        ? valorBase
+        : Math.max(0, number(item.valorBase ?? valorBase));
+      const valueEarned = roundCurrency(valorAplicado * percentage / 100);
       const { rows: participantRowsResult } = await client.query(
         `INSERT INTO public.actividades_operativas_participantes (actividad_id, tecnico_id, rol_participacion, porcentaje, valor_base, valor_ganado)
          VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
@@ -6054,17 +6426,6 @@ async function createOperationalActivity(payload: Payload, user: UserContext) {
          VALUES ($1,$2,$3,'pendiente')`,
         [row.id, participantId, leaderId],
       );
-
-      if (payload.periodoId) {
-        await client.query(
-          `INSERT INTO public.liquidacion_items
-            (periodo_id, actividad_id, participante_id, tecnico_id, fecha_operacion, tipo, porcentaje,
-             valor_base, valor_ganado, valor_ganado_original, estado, descripcion_snapshot, sede_snapshot)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,'pendiente',$10,$11)
-           ON CONFLICT (periodo_id, actividad_id, participante_id) DO NOTHING`,
-          [payload.periodoId, row.id, participantId, item.tecnicoId || item.tecnico_id, payload.fechaOperacion, type, percentage, valueBase, valueEarned, payload.descripcion || "Actividad operativa", payload.sedeNombre || null],
-        );
-      }
     }
 
     if (jsonArray(payload.evidencias).length) {
@@ -6079,6 +6440,7 @@ async function createOperationalActivity(payload: Payload, user: UserContext) {
     }
 
     if (!payload.deferSubmission) await client.query("UPDATE public.actividades_operativas SET estado = 'pendiente_aprobacion' WHERE id = $1", [row.id]);
+    await ensureLiquidationItemsForActivity(client, row.id);
       return { activityId: row.id, codigo: row.codigo, reused: false };
     });
     activityId = createdActivity.activityId;
@@ -6117,20 +6479,47 @@ async function addOperationalParticipant(payload: Payload, user: UserContext) {
   const activityId = canonicalActivityId(payload.actividadOperativaId || payload.activityId || payload.id);
   if (!activityId || !payload.tecnicoId) throw new Error("Actividad y técnico son obligatorios.");
   const result = await withTransaction(async (client) => {
-    const { rows: activityRowsResult } = await client.query("SELECT id, grupo_id, fecha_operacion, tipo, valor_base, valor_aplicado, descripcion, sede_id FROM public.actividades_operativas WHERE id = $1", [activityId]);
+    const locked = await lockActivity(client, activityId);
+    const { rows: activityRowsResult } = await client.query(
+      "SELECT id, grupo_id, fecha_operacion, tipo, valor_base, valor_aplicado, descripcion, sede_id FROM public.actividades_operativas WHERE id = $1",
+      [activityId],
+    );
     const activity = activityRowsResult[0];
     if (!activity) throw new Error("No se encontró la actividad.");
-    const { rows: existsRows } = await client.query("SELECT id FROM public.actividades_operativas_participantes WHERE actividad_id = $1 AND tecnico_id = $2", [activityId, payload.tecnicoId]);
+    const { rows: existsRows } = await client.query(
+      "SELECT id FROM public.actividades_operativas_participantes WHERE actividad_id = $1 AND tecnico_id = $2",
+      [activityId, payload.tecnicoId],
+    );
     if (existsRows[0]) return { activityId, participantId: existsRows[0].id };
-    const { rows: leaderRows } = await client.query("SELECT lider_id FROM public.grupos_trabajo WHERE id = $1", [activity.grupo_id]);
     const participantPercentage = number(payload.porcentaje);
     const participantBase = Math.max(0, number(payload.valorBase ?? activity.valor_base));
-    const participantEarned = activity.tipo === "recorrido"
-      ? Math.max(0, number(payload.valorGanado ?? (number(activity.valor_aplicado) * participantPercentage / 100)))
-      : calculateLiquidationAmount(number(activity.valor_aplicado), participantPercentage);
-    const { rows: participantRows } = await client.query("INSERT INTO public.actividades_operativas_participantes (actividad_id, tecnico_id, rol_participacion, porcentaje, valor_base, valor_ganado) VALUES ($1,$2,'acompanante',$3,$4,$5) RETURNING id", [activityId, payload.tecnicoId, participantPercentage, participantBase, participantEarned]);
-    await client.query("INSERT INTO public.actividades_operativas_aprobaciones (actividad_id, participante_id, revisor_id, estado) VALUES ($1,$2,$3,'pendiente')", [activityId, participantRows[0].id, leaderRows[0]?.lider_id || user.id]);
-    if (payload.periodoId) await client.query("INSERT INTO public.liquidacion_items (periodo_id, actividad_id, participante_id, tecnico_id, fecha_operacion, tipo, porcentaje, valor_base, valor_ganado, valor_ganado_original, estado, descripcion_snapshot) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,'pendiente',$10) ON CONFLICT DO NOTHING", [payload.periodoId, activityId, participantRows[0].id, payload.tecnicoId, activity.fecha_operacion, activity.tipo, participantPercentage, participantBase, participantEarned, activity.descripcion]);
+    const participantEarned = roundCurrency(number(activity.valor_aplicado) * participantPercentage / 100);
+    const { rows: participantRows } = await client.query(
+      "INSERT INTO public.actividades_operativas_participantes (actividad_id, tecnico_id, rol_participacion, porcentaje, valor_base, valor_ganado) VALUES ($1,$2,'acompanante',$3,$4,$5) RETURNING id",
+      [activityId, payload.tecnicoId, participantPercentage, participantBase, participantEarned],
+    );
+    let initialApprovalState: "aprobada" | "pendiente" = "pendiente";
+    let approvalReviewerId = await resolveApprovalReviewerId(client, activity.grupo_id || locked.grupo_id, user);
+    if (activity.tipo !== "recorrido") {
+      const { rows: approvedRows } = await client.query(
+        `SELECT revisor_id
+           FROM public.actividades_operativas_aprobaciones
+          WHERE actividad_id = $1 AND estado = 'aprobada'
+          ORDER BY revisado_en DESC NULLS LAST, updated_at DESC
+          LIMIT 1`,
+        [activityId],
+      );
+      if (approvedRows[0]) {
+        initialApprovalState = "aprobada";
+        approvalReviewerId = approvedRows[0].revisor_id || approvalReviewerId;
+      }
+    }
+    await client.query(
+      `INSERT INTO public.actividades_operativas_aprobaciones (actividad_id, participante_id, revisor_id, estado, revisado_en)
+       VALUES ($1,$2,$3,$4,CASE WHEN $4 = 'aprobada' THEN clock_timestamp() ELSE NULL END)`,
+      [activityId, participantRows[0].id, approvalReviewerId, initialApprovalState],
+    );
+    await ensureLiquidationItemsForActivity(client, activityId);
     return { activityId, participantId: participantRows[0].id };
   });
   await syncActivityAttendanceDiscounts(result.activityId);
@@ -6158,10 +6547,21 @@ async function updateOperationalActivity(payload: Payload, user: UserContext) {
   return true;
 }
 
-async function finalizeOperationalActivity(payload: Payload) {
+async function finalizeOperationalActivity(payload: Payload, user: UserContext) {
   const id = canonicalActivityId(payload.id || payload.actividadOperativaId || payload.activityId);
-  await dbQuery("UPDATE public.actividades_operativas SET estado = 'pendiente_aprobacion', updated_at = clock_timestamp(), version = version + 1 WHERE id = $1", [id]);
-  return true;
+  const isPrivileged = ["admin", "supervisor"].includes(user.rol);
+  await dbQuery(
+    `UPDATE public.actividades_operativas a
+        SET estado = 'pendiente_aprobacion', updated_at = clock_timestamp(), version = version + 1
+      WHERE a.id = $1
+        AND a.estado IN ('borrador', 'en_progreso')
+        AND ($2::boolean
+             OR a.creado_por_id = $3
+             OR EXISTS (SELECT 1 FROM public.actividades_operativas_participantes p WHERE p.actividad_id = a.id AND p.tecnico_id = $3)
+             OR EXISTS (SELECT 1 FROM public.grupos_trabajo g WHERE g.id = a.grupo_id AND g.lider_id = $3))`,
+    [id, isPrivileged, user.id],
+  );
+  return true; // compatibilidad: la app siempre recibió true
 }
 
 async function saveEvidence(payload: Payload, user: UserContext) {
@@ -6454,8 +6854,18 @@ async function cleanupExecute(payload: Payload) {
   const preview = await cleanupPreview(payload);
   const deletedCounts: Record<string, number> = {};
   if (jsonArray(payload.modules).includes("actividades_grupales")) {
-    const result = await dbQuery("UPDATE public.actividades_operativas SET estado = 'cancelada', updated_at = clock_timestamp() WHERE fecha_operacion BETWEEN $1 AND $2 AND estado <> 'cancelada'", [preview.range.startDate, preview.range.endDate]);
-    deletedCounts.actividades = result.rowCount || 0;
+    deletedCounts.actividades = await withTransaction(async (client) => {
+      const { rows } = await client.query(
+        `UPDATE public.actividades_operativas
+            SET estado = 'cancelada', updated_at = clock_timestamp()
+          WHERE fecha_operacion BETWEEN $1 AND $2 AND estado <> 'cancelada'
+          RETURNING id`,
+        [preview.range.startDate, preview.range.endDate],
+      );
+      const cancelledIds = rows.map((row: any) => String(row.id));
+      await voidOpenLiquidationItems(client, cancelledIds);
+      return cancelledIds.length;
+    });
   }
   if (jsonArray(payload.modules).includes("notificaciones")) {
     const result = await dbQuery("DELETE FROM public.notificaciones WHERE created_at::date BETWEEN $1 AND $2", [preview.range.startDate, preview.range.endDate]);

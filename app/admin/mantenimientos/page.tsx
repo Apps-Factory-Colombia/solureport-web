@@ -942,6 +942,18 @@ export default function MantenimientosPage() {
 
   const handleSave = async (data: Partial<Maintenance>) => {
     const isNew = !editingMaintenance;
+    const wasAlreadyReported = Boolean(
+      editingMaintenance && (
+        editingMaintenance.estado === "realizado"
+        || editingMaintenance.estado === "en_ejecucion"
+        || editingMaintenance.participantes?.some((p) => p.estadoReporte === "enviada" || p.estadoReporte === "aprobada" || Boolean(p.entregaId))
+      ),
+    );
+    const costChanged = Boolean(
+      editingMaintenance
+      && data.costoTecnicoTotal !== undefined
+      && Math.abs(Number(data.costoTecnicoTotal || 0) - Number(editingMaintenance.costoTecnicoTotal ?? 0)) > 0.005,
+    );
     try {
       const saved = editingMaintenance
         ? await updateMantenimiento(editingMaintenance.id, data)
@@ -964,7 +976,7 @@ export default function MantenimientosPage() {
       setActiveTab(targetTab);
       setNotification({
         type: "success",
-        message: `${isNew ? "Mantenimiento creado" : "Mantenimiento actualizado"} correctamente${saved.codigoRegistro ? ` · ${saved.codigoRegistro}` : ""}. Se mostrará en ${targetTab === "vencidos" ? "Vencidos" : targetTab === "realizados" ? "Realizados" : "Programados"}.`,
+        message: `${isNew ? "Mantenimiento creado" : "Mantenimiento actualizado"} correctamente${saved.codigoRegistro ? ` · ${saved.codigoRegistro}` : ""}. Se mostrará en ${targetTab === "vencidos" ? "Vencidos" : targetTab === "realizados" ? "Realizados" : "Programados"}.${wasAlreadyReported && costChanged ? " Se actualizará la liquidación del período abierto." : ""}`,
       });
       await loadMaintenancePage(targetTab, 1);
     } catch (err) {
@@ -997,7 +1009,7 @@ export default function MantenimientosPage() {
   const handleMarkAsCompleted = async (maintenance: Maintenance) => {
     if (completingMaintenanceId) return;
     const label = maintenance.codigoRegistro || getMaintenanceClientLabel(maintenance);
-    if (!window.confirm(`¿Confirmas que el mantenimiento ${label} sí fue realizado? Se moverá a Realizados y dejará de aparecer en Vencidos.`)) return;
+    if (!window.confirm(`¿Confirmas que el mantenimiento ${label} sí fue realizado? Se moverá a Realizados y dejará de aparecer en Vencidos.\n\nCompletado por administración: no genera pago.`)) return;
 
     setCompletingMaintenanceId(maintenance.id);
     setNotification({ type: "success", message: "Marcando mantenimiento como realizado…" });
@@ -1005,7 +1017,7 @@ export default function MantenimientosPage() {
       await markMantenimientoRealizado(maintenance.id);
       setNotification({
         type: "success",
-        message: `${label} fue marcado como realizado y ya no aparece en Vencidos.`,
+        message: `${label} fue marcado como realizado y ya no aparece en Vencidos. Completado por administración: no genera pago.`,
       });
       setPageByTab((current) => ({ ...current, vencidos: 1 }));
       await loadMaintenancePage("vencidos", 1);
@@ -1544,9 +1556,16 @@ export default function MantenimientosPage() {
                             <TableCell className="text-sm text-foreground/80">{getMaintenanceTechnicianLabel(maintenance)}</TableCell>
                             <TableCell className="text-sm text-foreground/80">{getMaintenanceProgressLabel(maintenance)}</TableCell>
                             <TableCell>
-                              <Badge variant="outline" className={cn("text-xs", status.color)}>
-                                {status.label}
-                              </Badge>
+                              <div className="space-y-1">
+                                <Badge variant="outline" className={cn("text-xs", status.color)}>
+                                  {status.label}
+                                </Badge>
+                                {maintenance.adminCompletadoAt && (
+                                  <p className="text-[11px] text-amber-400">
+                                    Completado por administración: no genera pago
+                                  </p>
+                                )}
+                              </div>
                             </TableCell>
                             <TableCell className="text-right text-sm font-medium text-foreground">
                               {formatCurrency(getMaintenanceAnnualValue(maintenance))}
@@ -1604,10 +1623,17 @@ export default function MantenimientosPage() {
                           </TableCell>
                           <TableCell className="text-sm text-foreground/80">{m.proximaFecha || "—"}</TableCell>
                           <TableCell>
-                            <Badge variant="outline" className={cn("text-xs gap-1", status.color)}>
-                              <StatusIcon className="h-3 w-3" />
-                              {status.label}
-                            </Badge>
+                            <div className="space-y-1">
+                              <Badge variant="outline" className={cn("text-xs gap-1", status.color)}>
+                                <StatusIcon className="h-3 w-3" />
+                                {status.label}
+                              </Badge>
+                              {m.adminCompletadoAt && (
+                                <p className="text-[11px] text-amber-400">
+                                  Completado por administración: no genera pago
+                                </p>
+                              )}
+                            </div>
                           </TableCell>
                           <TableCell>
                             <DropdownMenu>
@@ -1711,9 +1737,16 @@ export default function MantenimientosPage() {
                             </p>
                           </div>
                         </div>
-                        <Badge variant="outline" className={cn("text-xs", status.color)}>
-                          {status.label}
-                        </Badge>
+                        <div className="text-right space-y-1">
+                          <Badge variant="outline" className={cn("text-xs", status.color)}>
+                            {status.label}
+                          </Badge>
+                          {m.adminCompletadoAt && (
+                            <p className="text-[11px] text-amber-400">
+                              Completado por administración: no genera pago
+                            </p>
+                          )}
+                        </div>
                       </div>
                     );
                   })
@@ -1815,9 +1848,16 @@ export default function MantenimientosPage() {
                               {formatCurrency(getMaintenancePaymentCost(m))}
                             </TableCell>
                             <TableCell>
-                              <Badge variant="outline" className={cn("text-xs", status.color)}>
-                                {status.label}
-                              </Badge>
+                              <div className="space-y-1">
+                                <Badge variant="outline" className={cn("text-xs", status.color)}>
+                                  {status.label}
+                                </Badge>
+                                {m.adminCompletadoAt && (
+                                  <p className="text-[11px] text-amber-400">
+                                    Completado por administración: no genera pago
+                                  </p>
+                                )}
+                              </div>
                             </TableCell>
                             <TableCell className="text-right">
                               <div className="flex items-center justify-end gap-2">

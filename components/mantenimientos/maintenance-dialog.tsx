@@ -429,6 +429,17 @@ export function MaintenanceDialog({
                 required
               />
               <p className="text-xs text-muted-foreground">Déjalo en 0 mientras administración define el valor técnico real.</p>
+              {maintenance
+                && (
+                  maintenance.estado === "realizado"
+                  || maintenance.estado === "en_ejecucion"
+                  || Boolean(maintenance.participantes?.some((p) => p.estadoReporte === "enviada" || p.estadoReporte === "aprobada" || Boolean(p.entregaId)))
+                )
+                && Math.abs((Number(formData.costoTecnicoTotal || 0) || 0) - (Number(maintenance.costoTecnicoTotal ?? 0) || 0)) > 0.005 && (
+                <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                  Se actualizará la liquidación del período abierto.
+                </p>
+              )}
           </div>
 
           <div className="space-y-3 rounded-lg border border-border/50 bg-secondary/20 p-4">

@@ -1,4 +1,4 @@
-import { LiquidationEntry, LiquidationPeriod } from "@/lib/types";
+import { LiquidationPeriod } from "@/lib/types";
 import { dataRequest } from "../client";
 
 export type CanonicalLiquidationTechnician = {
@@ -56,8 +56,6 @@ export async function createPeriodo(period: Partial<LiquidationPeriod>): Promise
 export async function updatePeriodo(id: string, period: Partial<LiquidationPeriod>): Promise<LiquidationPeriod> { return dataRequest<LiquidationPeriod>("periods.update", { id, ...period }); }
 export async function closePeriodo(id: string): Promise<LiquidationPeriod> { return dataRequest<LiquidationPeriod>("periods.close", { id }); }
 export async function deletePeriodo(id: string): Promise<void> { await dataRequest("periods.delete", { id }); }
-export async function getLiquidationEntries(): Promise<LiquidationEntry[]> { return dataRequest<LiquidationEntry[]>("liquidation.periodEntries"); }
 export async function getCanonicalLiquidationSummary(periodoId: string): Promise<CanonicalLiquidationSummary> {
   return dataRequest<CanonicalLiquidationSummary>("liquidation.periodSummary", { periodoId });
 }
-export async function createLiquidationEntry(entry: Partial<LiquidationEntry> & { periodoId: string }): Promise<LiquidationEntry> { return dataRequest<LiquidationEntry>("liquidation.create", entry); }

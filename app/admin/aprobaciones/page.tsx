@@ -1707,7 +1707,14 @@ export default function AprobacionesPage() {
           : { ...report, costoActividad: nextCost };
       }
       const notificationTargets = usesSharedBasePricing(report) ? getSharedReportsForReport(report) : [report];
-      const approvalTargets = report.tipo === "mantenimiento_preventivo" ? [report] : notificationTargets;
+      const seenActivityIds = new Set<string>();
+      const approvalTargets = notificationTargets.filter((item) => {
+        if (item.tipo === "recorrido") return true;
+        const key = item.actividadOperativaId || item.id.split(":")[0];
+        if (seenActivityIds.has(key)) return false;
+        seenActivityIds.add(key);
+        return true;
+      });
       await Promise.all(approvalTargets.map((item) => updateEstadoAprobacion(item.id, "aprobado")));
       notificationTargets.forEach((item) => updateReportStatusInState(item.id, "aprobado"));
       setDetailOpen(false);
@@ -1770,7 +1777,14 @@ export default function AprobacionesPage() {
           : { ...report, costoActividad: nextCost };
       }
       const notificationTargets = usesSharedBasePricing(report) ? getSharedReportsForReport(report) : [report];
-      const rejectTargets = report.tipo === "mantenimiento_preventivo" ? [report] : notificationTargets;
+      const seenActivityIds = new Set<string>();
+      const rejectTargets = notificationTargets.filter((item) => {
+        if (item.tipo === "recorrido") return true;
+        const key = item.actividadOperativaId || item.id.split(":")[0];
+        if (seenActivityIds.has(key)) return false;
+        seenActivityIds.add(key);
+        return true;
+      });
       await Promise.all(rejectTargets.map((item) => updateEstadoAprobacion(item.id, "rechazado")));
       await Promise.all(notificationTargets.map(async (item) => {
         const tipo = getTipoConfig(String(item.tipo));
@@ -1797,15 +1811,19 @@ export default function AprobacionesPage() {
     setProcessing(true);
     setProcessingLabel("Revirtiendo aprobación..." );
     try {
-      const targets = report.tipo === "mantenimiento_preventivo"
-        ? [report]
-        : usesSharedBasePricing(report)
-          ? getSharedReportsForReport(report)
-          : [report];
-      await Promise.all(targets.map(async (item) => {
-        await updateEstadoAprobacion(item.id, "pendiente");
-        updateReportStatusInState(item.id, "pendiente");
-      }));
+      const targets = usesSharedBasePricing(report)
+        ? getSharedReportsForReport(report)
+        : [report];
+      const seenActivityIds = new Set<string>();
+      const reactivateTargets = targets.filter((item) => {
+        if (item.tipo === "recorrido") return true;
+        const key = item.actividadOperativaId || item.id.split(":")[0];
+        if (seenActivityIds.has(key)) return false;
+        seenActivityIds.add(key);
+        return true;
+      });
+      await Promise.all(reactivateTargets.map((item) => updateEstadoAprobacion(item.id, "pendiente")));
+      targets.forEach((item) => updateReportStatusInState(item.id, "pendiente"));
       setDetailOpen(false);
       setSelectedReport(null);
     } catch (err) {
@@ -2125,8 +2143,10 @@ export default function AprobacionesPage() {
                       <estado.icon className="h-3 w-3" />
                       {estado.label}
                     </Badge>
-                    {row.isShared && (
-                      <p className="mt-1 text-[11px] text-muted-foreground">Se aprueba por actividad completa.</p>
+                    {row.tipo !== "recorrido" && (
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        Se aprueba para todos los participantes ({row.participantCount})
+                      </p>
                     )}
                   </TableCell>
                   <TableCell className="text-right">
@@ -3161,7 +3181,9 @@ export default function AprobacionesPage() {
                           <div className="rounded-lg border border-border/50 bg-secondary/20 p-3">
                             <p className="text-xs text-muted-foreground">Participantes</p>
                             <p className="text-sm font-semibold text-foreground">{sharedParticipantsDraftSummary.participants.length}</p>
-                            <p className="text-xs text-muted-foreground">La aprobación aplica a toda la actividad</p>
+                            <p className="text-xs text-muted-foreground">
+                              Se aprueba para todos los participantes ({sharedParticipantsDraftSummary.participants.length})
+                            </p>
                           </div>
                         </div>
                         <div className="rounded-lg border border-border/50 bg-secondary/20 p-3">

@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "eslint",
     "test:unit": "node --experimental-strip-types --test tests/unit/liquidation-math.test.ts",
+    "test:integration": "node --experimental-strip-types --test tests/integration/*.test.ts",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
     "test:e2e:ui": "playwright test --ui"

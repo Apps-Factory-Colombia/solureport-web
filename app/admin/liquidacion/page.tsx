@@ -50,15 +50,15 @@ import {
   Eye,
   ChevronDown,
   Percent,
+  Plus,
 } from "lucide-react";
 import * as XLSX from "xlsx-js-style";
-import { LiquidationPeriod, User, WorkGroup, ActivityReport, ArrivalRecord } from "@/lib/types";
-import { getPeriodos, closePeriodo, getCanonicalLiquidationSummary, CanonicalLiquidationSummary } from "@/lib/data/services/liquidacion";
+import { LiquidationPeriod, User, WorkGroup, ActivityReport } from "@/lib/types";
+import { getPeriodos, createPeriodo, closePeriodo, getCanonicalLiquidationSummary, CanonicalLiquidationSummary } from "@/lib/data/services/liquidacion";
 import { getConfiguracion } from "@/lib/data/services/configuracion";
 import { getUsuarios, updateUsuario } from "@/lib/data/services/usuarios";
 import { getGrupos } from "@/lib/data/services/grupos";
 import { deleteReporteActividadAdmin, getReportesActividad } from "@/lib/data/services/reportes-actividad";
-import { getLlegadas } from "@/lib/data/services/llegadas";
 import { clearDataRequestCache } from "@/lib/data/client";
 import { cn } from "@/lib/utils";
 import { formatReceiptName, generateTablePDF, generateComprobantePDF } from "@/lib/utils/pdf-generator";
@@ -72,6 +72,7 @@ import {
 } from "@/components/ui/pagination";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { getDisplayReportObservations, getReportServiceDetail } from "@/lib/utils/report-content";
+import { assertReceiptConceptsReconcile, calculateReceiptConcepts } from "@/lib/utils/liquidation-math";
 
 import { CompanySettings } from "@/lib/types";
 
@@ -148,13 +149,12 @@ function getRouteBonusDescription(report: ActivityReport) {
   return site ? `EDIFICIO ${site.toLocaleUpperCase("es-CO")} - ${description}` : description;
 }
 
-// Cada reporte descuenta su propio bruto. El total del comprobante sale de sumar
-// estos valores; nunca se reparte un total guardado entre reportes.
+// Cada reporte expone el descuento calculado por la API canónica.
 function getAttendanceDiscountByReport(reports: ActivityReport[]) {
   const result = new Map<string, number>();
   reports.forEach((report) => {
     if (report.tipo === "recorrido") return;
-    result.set(report.id, getReportLiquidationDiscount(report) ?? 0);
+    result.set(report.id, getReportLiquidationDiscount(report));
   });
   return result;
 }
@@ -166,14 +166,41 @@ function getEstadoLabel(estado: ActivityReport["estadoAprobacionLider"]) {
 }
 
 function isApprovedLiquidationReport(report: ActivityReport) {
-  if (report.liquidacionEstado) {
-    return report.liquidacionEstado === "aprobado" || report.liquidacionEstado === "pagado";
-  }
+  return report.liquidacionEstado === "aprobado" || report.liquidacionEstado === "pagado";
+}
 
-  // Legacy approved reports may not have a materialized liquidation item yet.
-  // The API marks them as payable from their approval while no frozen snapshot
-  // exists, so keep the client-side payment summaries consistent with that.
-  return report.estadoAprobacionLider === "aprobado";
+function addDaysIso(isoDate: string, days: number) {
+  const [year, month, day] = isoDate.split("-").map(Number);
+  const utc = new Date(Date.UTC(year, (month || 1) - 1, (day || 1) + days));
+  return utc.toISOString().slice(0, 10);
+}
+
+function suggestNextPeriodDates(periods: LiquidationPeriod[]) {
+  const latestEnd = periods
+    .map((period) => period.fechaFin)
+    .filter(Boolean)
+    .sort()
+    .at(-1);
+  if (latestEnd) {
+    const start = addDaysIso(latestEnd, 1);
+    const [year, month, day] = start.split("-").map(Number);
+    const endDay = day <= 15 ? 15 : new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const end = `${year}-${String(month).padStart(2, "0")}-${String(endDay).padStart(2, "0")}`;
+    return { fechaInicio: start, fechaFin: end };
+  }
+  const todayBogota = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Bogota" }).format(new Date());
+  const [year, month, day] = todayBogota.split("-").map(Number);
+  if (day <= 15) {
+    return {
+      fechaInicio: `${year}-${String(month).padStart(2, "0")}-01`,
+      fechaFin: `${year}-${String(month).padStart(2, "0")}-15`,
+    };
+  }
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return {
+    fechaInicio: `${year}-${String(month).padStart(2, "0")}-16`,
+    fechaFin: `${year}-${String(month).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`,
+  };
 }
 
 type TechLiquidationSummary = {
@@ -212,93 +239,34 @@ type GroupLiquidationDisplaySummary = GroupLiquidationSummary & {
   actividadesAprobadas: number;
 };
 
-function clampPercentage(value: number) {
-  return Math.max(0, Math.min(100, value));
-}
-
-function calculateDiscountValue(base: number, percentage: number) {
-  if (base <= 0 || percentage <= 0) return 0;
-  return Math.round(base * percentage / 100);
-}
-
 function buildStableOrderKey(periodId: string, entityId: string) {
   return `${periodId}:${entityId}`;
 }
 
 function getReportLiquidationBaseValue(report: ActivityReport) {
-  // En un período abierto el valor aplicado es el canónico. La base guardada en
-  // liquidación puede quedar atrás (p. ej. $15.000 guardado y $90.000 aplicado).
-  if (!report.liquidacionCongelada && report.valorActividadAplicadoGlobal != null) {
-    return Number(report.valorActividadAplicadoGlobal) || 0;
-  }
-
-  if (report.liquidacionValorBase != null) {
-    return Number(report.liquidacionValorBase) || 0;
-  }
-
-  const activityBaseValue = Number(report.valorActividadBaseGlobal ?? report.costoActividadDefault ?? 0) || 0;
-  if (activityBaseValue > 0) return activityBaseValue;
-
-  if (report.tipo === "recorrido") {
-    return Number(report.costoActividad ?? 0) || 0;
-  }
-
-  return Number(report.costoActividad ?? 0) || 0;
+  return Number(report.liquidacionValorBase ?? 0) || 0;
 }
 
 function getReportLiquidationPercentage(report: ActivityReport) {
-  const explicitPercentage = Number(report.porcentajeParticipacion ?? 0) || 0;
-  if (explicitPercentage > 0 && explicitPercentage <= 100) {
-    return explicitPercentage;
+  if (report.porcentajeParticipacion != null) {
+    const explicitPercentage = Number(report.porcentajeParticipacion);
+    if (Number.isFinite(explicitPercentage) && explicitPercentage >= 0 && explicitPercentage <= 100) {
+      return explicitPercentage;
+    }
   }
-
   return 100;
 }
 
 function getReportLiquidationEarnedValue(report: ActivityReport) {
-  if (report.liquidacionValorGanado != null) {
-    return Number(report.liquidacionValorGanado) || 0;
-  }
-
-  if (report.tipo === "visita_tecnica") {
-    const currentValue = Number(report.costoActividad ?? 0) || 0;
-    const defaultValue = Number(report.costoActividadDefault ?? 0) || 0;
-
-    if (currentValue <= 0 && defaultValue > 0 && !report.valorModificado) {
-      return defaultValue;
-    }
-
-    return currentValue;
-  }
-
-  if (report.tipo === "mantenimiento_preventivo") {
-    const currentValue = Number(report.costoActividad ?? 0) || 0;
-    const defaultValue = Number(report.costoActividadDefault ?? 0) || 0;
-
-    if (currentValue <= 0 && defaultValue > 0 && !report.valorModificado) {
-      return defaultValue;
-    }
-
-    return currentValue;
-  }
-
-  return Number(report.costoActividad ?? 0) || 0;
+  return Number(report.liquidacionValorGanado ?? 0) || 0;
 }
 
 function getReportLiquidationGrossValue(report: ActivityReport) {
-  return report.liquidacionValorGanadoOriginal != null
-    ? Number(report.liquidacionValorGanadoOriginal) || 0
-    : getReportLiquidationEarnedValue(report);
+  return Number(report.liquidacionValorGanadoOriginal ?? 0) || 0;
 }
 
 function getReportLiquidationDiscount(report: ActivityReport) {
-  if (report.liquidacionDescuentoTardanza == null) return null;
-  if (report.liquidacionCongelada) return Number(report.liquidacionDescuentoTardanza) || 0;
-
-  // En un período abierto el descuento sale del mismo valor aplicado que el bruto,
-  // no de la copia guardada, para que ambos cuadren.
-  const attendancePercentage = Number(report.liquidacionPorcentajeDescuentoTardanza ?? 0) || 0;
-  return Math.round(getReportLiquidationGrossValue(report) * attendancePercentage) / 100;
+  return Number(report.liquidacionDescuentoTardanza ?? 0) || 0;
 }
 
 function styleExcelSheet(
@@ -401,13 +369,18 @@ export default function LiquidacionPage() {
   const [actReports, setActReports] = useState<ActivityReport[]>([]);
   const [reportsLoading, setReportsLoading] = useState(false);
   const [reportsLoadError, setReportsLoadError] = useState<string | null>(null);
-  const [arrivalRecords, setArrivalRecords] = useState<ArrivalRecord[]>([]);
   const [companySettings, setCompanySettings] = useState<CompanySettings | null>(null);
   const [canonicalSummary, setCanonicalSummary] = useState<CanonicalLiquidationSummary | null>(null);
   const [canonicalSummaryLoading, setCanonicalSummaryLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [selectedPeriodId, setSelectedPeriodId] = useState("");
   const [closeDialogOpen, setCloseDialogOpen] = useState(false);
+  const [closePeriodError, setClosePeriodError] = useState<string | null>(null);
+  const [createPeriodOpen, setCreatePeriodOpen] = useState(false);
+  const [newPeriodStart, setNewPeriodStart] = useState("");
+  const [newPeriodEnd, setNewPeriodEnd] = useState("");
+  const [creatingPeriod, setCreatingPeriod] = useState(false);
+  const [createPeriodError, setCreatePeriodError] = useState<string | null>(null);
   const [comprobanteOpen, setComprobanteOpen] = useState(false);
   const [selectedTechId, setSelectedTechId] = useState<string | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<string>("todos");
@@ -454,6 +427,7 @@ export default function LiquidacionPage() {
     if (!selectedPeriod) return;
     rememberScrollPosition();
     setClosing(true);
+    setClosePeriodError(null);
     try {
       await closePeriodo(selectedPeriod.id);
 
@@ -494,13 +468,60 @@ export default function LiquidacionPage() {
         console.error("Error enviando emails (no bloqueante):", emailErr);
       }
 
+      clearDataRequestCache();
       const updatedPeriods = await getPeriodos();
       setPeriods(updatedPeriods);
+      await Promise.all([
+        loadPeriodReports(selectedPeriod.id),
+        loadCanonicalSummary(selectedPeriod.id),
+      ]);
       setCloseDialogOpen(false);
     } catch (err) {
       console.error("Error cerrando período:", err);
+      setClosePeriodError(err instanceof Error ? err.message : "No se pudo cerrar el período.");
     } finally {
       setClosing(false);
+    }
+  };
+
+  const handleOpenCreatePeriod = () => {
+    const suggested = suggestNextPeriodDates(periods);
+    setNewPeriodStart(suggested.fechaInicio);
+    setNewPeriodEnd(suggested.fechaFin);
+    setCreatePeriodError(null);
+    setCreatePeriodOpen(true);
+  };
+
+  const handleCreatePeriod = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!newPeriodStart || !newPeriodEnd) {
+      setCreatePeriodError("Debes indicar las fechas de inicio y fin del período.");
+      return;
+    }
+    if (newPeriodEnd < newPeriodStart) {
+      setCreatePeriodError("La fecha de fin debe ser igual o posterior a la fecha de inicio.");
+      return;
+    }
+    setCreatingPeriod(true);
+    setCreatePeriodError(null);
+    try {
+      const created = await createPeriodo({
+        fechaInicio: newPeriodStart,
+        fechaFin: newPeriodEnd,
+        estado: "abierto",
+      });
+      clearDataRequestCache();
+      const updatedPeriods = await getPeriodos();
+      setPeriods(updatedPeriods);
+      if (!selectedPeriodId) {
+        setSelectedPeriodId(created.id);
+      }
+      setCreatePeriodOpen(false);
+    } catch (err) {
+      console.error("Error creando período:", err);
+      setCreatePeriodError(err instanceof Error ? err.message : "No se pudo crear el período.");
+    } finally {
+      setCreatingPeriod(false);
     }
   };
 
@@ -508,25 +529,22 @@ export default function LiquidacionPage() {
     const requestId = ++liquidationRequestRef.current;
     setLoading(true);
     Promise.allSettled([
-      getPeriodos(), getUsuarios(), getGrupos(), getConfiguracion(), getLlegadas(),
-    ]).then(([periodsResult, usersResult, groupsResult, settingsResult, arrivalsResult]) => {
+      getPeriodos(), getUsuarios(), getGrupos(), getConfiguracion(),
+    ]).then(([periodsResult, usersResult, groupsResult, settingsResult]) => {
       if (requestId !== liquidationRequestRef.current) return;
       const p = periodsResult.status === "fulfilled" ? periodsResult.value : [];
       const u = usersResult.status === "fulfilled" ? usersResult.value : [];
       const g = groupsResult.status === "fulfilled" ? groupsResult.value : [];
       const s = settingsResult.status === "fulfilled" ? settingsResult.value : null;
-      const l = arrivalsResult.status === "fulfilled" ? arrivalsResult.value : [];
 
       if (periodsResult.status === "rejected") console.error("Error cargando períodos en liquidación:", periodsResult.reason);
       if (usersResult.status === "rejected") console.error("Error cargando usuarios en liquidación:", usersResult.reason);
       if (groupsResult.status === "rejected") console.error("Error cargando grupos en liquidación:", groupsResult.reason);
       if (settingsResult.status === "rejected") console.error("Error cargando configuración en liquidación:", settingsResult.reason);
-      if (arrivalsResult.status === "rejected") console.error("Error cargando llegadas en liquidación:", arrivalsResult.reason);
 
       setPeriods(p);
       setUsers(u);
       setGroups(g);
-      setArrivalRecords(l);
       setCompanySettings(s);
       const initialPeriodId = p[0]?.id || "";
       setSelectedPeriodId((current) => (current && p.some((period) => period.id === current) ? current : initialPeriodId));
@@ -617,7 +635,7 @@ export default function LiquidacionPage() {
     });
 
     return () => window.cancelAnimationFrame(frame);
-  }, [periods, actReports, arrivalRecords]);
+  }, [periods, actReports]);
 
   // Reset page when filters change
   useEffect(() => {
@@ -641,12 +659,7 @@ export default function LiquidacionPage() {
   const selectedPeriod = periods.find((p) => p.id === selectedPeriodId);
   const hasSelectedPeriod = !!selectedPeriod;
 
-  const isDateWithinSelectedPeriod = (fecha: string) => {
-    if (!selectedPeriod) return false;
-    return fecha >= selectedPeriod.fechaInicio && fecha <= selectedPeriod.fechaFin;
-  };
-
-  // Reportes de actividad del período (fuente principal de datos)
+  // Reportes de actividad del período (fuente de detalle alineada al cálculo canónico)
   const periodReports = actReports.filter(
     (r) => r.periodoId === selectedPeriodId
   );
@@ -657,64 +670,14 @@ export default function LiquidacionPage() {
   const periodRouteCount = periodReports.filter((report) => report.tipo === "recorrido").length;
   const periodTechnicalVisitCount = periodReports.filter((report) => report.tipo === "visita_tecnica").length;
 
-  const discountRecordsByUser = arrivalRecords.reduce<Map<string, number>>((acc, record) => {
-    if (!record.descuentoAplicado || !isDateWithinSelectedPeriod(record.fecha)) {
-      return acc;
-    }
-
-    const percentage = Number(record.porcentajeDescuento || companySettings?.porcentajeDescuentoTardanza || 0) || 0;
-    if (percentage <= 0) return acc;
-
-    // El porcentaje es una configuración por período, no una suma por cada
-    // llegada. Varias tardanzas no pueden convertir un 30% configurado en 90%.
-    const current = acc.get(record.usuarioId) || 0;
-    acc.set(record.usuarioId, clampPercentage(Math.max(current, percentage)));
-    return acc;
-  }, new Map());
-
-  const defaultExtraPct = companySettings?.porcentajeExtraLider || 0;
-  const defaultExtraActivo = companySettings?.extraLiderActivo ?? false;
-
-  const liveLeaderExtraByTech = groups.reduce<Map<string, number>>((acc, group) => {
-    const liderId = group.liderId;
-    if (!liderId) return acc;
-
-    const porcentajeExtraLiderAplicado = defaultExtraPct;
-    const extraLiderActivo = defaultExtraActivo;
-
-    if (!extraLiderActivo || porcentajeExtraLiderAplicado <= 0) {
-      acc.set(liderId, 0);
-      return acc;
-    }
-
-    const groupMembers = users.filter((user) => group.miembros.includes(user.id) && user.id !== liderId);
-    const excludedTechnicianIds: string[] = [];
-
-    let extraBase = 0;
-
-    groupMembers.forEach((member) => {
-      if (excludedTechnicianIds.includes(member.id)) return;
-
-      const memberReports = periodReports.filter(
-        (report) => report.tecnicoId === member.id
-          && report.tipo !== "recorrido"
-          && report.estadoAprobacionLider === "aprobado"
-          && report.liderGrupoId === liderId
-      );
-
-      extraBase += memberReports.reduce((sum, report) => sum + getReportLiquidationEarnedValue(report), 0);
-    });
-
-    acc.set(liderId, Math.round(extraBase * porcentajeExtraLiderAplicado / 100));
-    return acc;
-  }, new Map());
-
-  // En un periodo cerrado, la API devuelve el extra calculado al cierre.
-  // Nunca reconstruirlo con la configuración vigente: esa configuración puede
-  // haber cambiado después y alteraría el histórico/PDF.
-  const leaderExtraByTech = canonicalSummary
-    ? new Map(canonicalSummary.technicians.map((row) => [row.tecnicoId, row.extraLider]))
-    : liveLeaderExtraByTech;
+  const canonicalTechById = new Map(
+    (canonicalSummary?.technicians || []).map((row) => [row.tecnicoId, row]),
+  );
+  const leaderExtraByTech = new Map(
+    (canonicalSummary?.technicians || [])
+      .filter((row) => row.extraLider > 0)
+      .map((row) => [row.tecnicoId, row.extraLider]),
+  );
 
   const leaderGroupByTech = groups.reduce<Map<string, string>>((acc, group) => {
     if (group.liderId && !acc.has(group.liderId)) {
@@ -723,7 +686,7 @@ export default function LiquidacionPage() {
     return acc;
   }, new Map());
 
-  const totalExtraLeaderPeriod = Array.from(leaderExtraByTech.values()).reduce((sum, value) => sum + value, 0);
+  const totalExtraLeaderPeriod = canonicalSummary?.totals.extraLider ?? 0;
   const usersById = new Map(users.map((user) => [user.id, user]));
   const groupsById = new Map(groups.map((group) => [group.id, group]));
   const groupIdByUser = users.reduce<Map<string, string | null>>((acc, user) => {
@@ -733,271 +696,112 @@ export default function LiquidacionPage() {
     return acc;
   }, new Map());
 
-  const buildTechSummary = (reports: ActivityReport[], includeLeaderExtra: boolean = false) => {
-    const summary = new Map<string, TechLiquidationSummary>();
-
-    reports.forEach((report) => {
-      const tech = users.find((u) => u.id === report.tecnicoId);
-      if (!tech) return;
-
-      const existing = summary.get(report.tecnicoId) || {
-        nombre: `${tech.nombre} ${tech.apellido}`,
-        actividades: 0,
-        totalBruto: 0,
-        totalNoRecorridos: 0,
-        totalRecorridos: 0,
-        extraLider: 0,
-        descuentoPorcentaje: 0,
-        descuentoValor: 0,
-        total: 0,
-      };
-
-      const grossValue = getReportLiquidationGrossValue(report);
-      const payableValue = getReportLiquidationEarnedValue(report);
-      existing.actividades += 1;
-      existing.totalBruto += grossValue;
-      if (report.tipo === "recorrido") {
-        existing.totalRecorridos += payableValue;
-      } else {
-        existing.totalNoRecorridos += grossValue;
-      }
-
-      summary.set(report.tecnicoId, existing);
-    });
-
-    if (includeLeaderExtra) {
-      leaderExtraByTech.forEach((extraValue, techId) => {
-        if (extraValue <= 0 && !summary.has(techId)) return;
-
-        const tech = users.find((u) => u.id === techId);
-        if (!tech) return;
-
-        if (!summary.has(techId)) {
-          summary.set(techId, {
-            nombre: `${tech.nombre} ${tech.apellido}`,
-            actividades: 0,
-            totalBruto: 0,
-            totalNoRecorridos: 0,
-            totalRecorridos: 0,
-            extraLider: 0,
-            descuentoPorcentaje: 0,
-            descuentoValor: 0,
-            total: 0,
-          });
-        }
-      });
+  const hasPeriodLinesForUser = (userId: string) => {
+    const row = canonicalTechById.get(userId);
+    if (row && (row.actividades > 0 || row.total > 0 || row.totalPendiente > 0 || row.extraLider > 0 || row.extraLiderPendiente > 0)) {
+      return true;
     }
-
-    summary.forEach((item, techId) => {
-      const techReports = reports.filter((report) => report.tecnicoId === techId);
-      const nonRouteReports = techReports.filter((report) => report.tipo !== "recorrido");
-      const canonicalDiscounts = nonRouteReports.reduce((sum, report) => sum + (getReportLiquidationDiscount(report) ?? 0), 0);
-      const hasCanonicalDiscount = nonRouteReports.some((report) => getReportLiquidationDiscount(report) !== null);
-      item.descuentoPorcentaje = hasCanonicalDiscount
-        ? nonRouteReports.reduce((max, report) => Math.max(max, Number(report.liquidacionPorcentajeDescuentoTardanza || 0)), 0)
-        : discountRecordsByUser.get(techId) || 0;
-      item.descuentoValor = hasCanonicalDiscount
-        ? canonicalDiscounts
-        : calculateDiscountValue(item.totalNoRecorridos, item.descuentoPorcentaje);
-      item.extraLider = includeLeaderExtra ? (leaderExtraByTech.get(techId) || 0) : 0;
-      item.total = item.totalBruto - item.descuentoValor + item.extraLider;
-    });
-
-    return summary;
+    return periodReports.some((report) => report.tecnicoId === userId);
   };
 
-  const buildTechDisplaySummary = (
+  const buildTechSummary = (
     seedUsers: User[],
     visibleReports: ActivityReport[],
-    payableReports: ActivityReport[],
-    includeLeaderExtra: boolean = false,
   ) => {
-    const payableSummary = buildTechSummary(payableReports, includeLeaderExtra);
     const visibleCounts = new Map<string, number>();
-
     visibleReports.forEach((report) => {
       visibleCounts.set(report.tecnicoId, (visibleCounts.get(report.tecnicoId) || 0) + 1);
     });
 
     const summary = new Map<string, TechLiquidationDisplaySummary>();
-
     seedUsers.forEach((tech) => {
-      const payableData = payableSummary.get(tech.id);
+      const row = canonicalTechById.get(tech.id);
+      const totalNoRecorridos = row?.totalNoRecorridos || 0;
+      const descuentoValor = row?.descuentoValor || 0;
       summary.set(tech.id, {
-        nombre: payableData?.nombre || `${tech.nombre} ${tech.apellido}`,
-        actividades: payableData?.actividades || 0,
+        nombre: row?.nombre || `${tech.nombre} ${tech.apellido}`,
+        actividades: row?.actividadesAprobadas || 0,
         actividadesVisibles: visibleCounts.get(tech.id) || 0,
-        actividadesAprobadas: payableData?.actividades || 0,
-        totalBruto: payableData?.totalBruto || 0,
-        totalNoRecorridos: payableData?.totalNoRecorridos || 0,
-        totalRecorridos: payableData?.totalRecorridos || 0,
-        extraLider: payableData?.extraLider || 0,
-        descuentoPorcentaje: payableData?.descuentoPorcentaje || 0,
-        descuentoValor: payableData?.descuentoValor || 0,
-        total: payableData?.total || 0,
+        actividadesAprobadas: row?.actividadesAprobadas || 0,
+        totalBruto: row?.totalBruto || 0,
+        totalNoRecorridos,
+        totalRecorridos: row?.totalRecorridos || 0,
+        pendiente: row?.totalPendiente || 0,
+        recorridosPendientes: row?.totalRecorridosPendientes || 0,
+        extraLider: row?.extraLider || 0,
+        extraLiderPendiente: row?.extraLiderPendiente || 0,
+        descuentoPorcentaje: totalNoRecorridos > 0
+          ? Math.round((descuentoValor / totalNoRecorridos) * 100)
+          : 0,
+        descuentoValor,
+        total: row?.total || 0,
       });
-    });
-
-    visibleCounts.forEach((actividadesVisibles, techId) => {
-      const existing = summary.get(techId);
-      if (!existing) return;
-      existing.actividadesVisibles = actividadesVisibles;
     });
 
     return summary;
   };
 
-  const buildGroupSummary = (reports: ActivityReport[], includeLeaderExtra: boolean = false) => {
-    const summary = new Map<string, GroupLiquidationSummary>();
-    const nonRecSubtotalByGroupAndUser = new Map<string, number>();
-    const canonicalDiscountByGroup = new Map<string, number>();
-    const groupsWithCanonicalDiscount = new Set<string>();
+  const buildGroupSummary = (
+    seedGroups: WorkGroup[],
+    visibleReports: ActivityReport[],
+  ) => {
+    const visibleCounts = new Map<string, number>();
+    visibleReports.forEach((report) => {
+      visibleCounts.set(report.grupoId, (visibleCounts.get(report.grupoId) || 0) + 1);
+    });
 
-    reports.forEach((report) => {
-      const group = groups.find((g) => g.id === report.grupoId);
-      if (!group) return;
-
-      const existing = summary.get(report.grupoId) || {
+    const summary = new Map<string, GroupLiquidationDisplaySummary>();
+    seedGroups.forEach((group) => {
+      summary.set(group.id, {
         nombre: group.nombre,
         actividades: 0,
+        actividadesVisibles: visibleCounts.get(group.id) || 0,
+        actividadesAprobadas: 0,
         totalBruto: 0,
         totalNoRecorridos: 0,
         totalRecorridos: 0,
         extraLider: 0,
         descuentoValor: 0,
         total: 0,
-      };
+      });
+    });
 
-      const grossValue = getReportLiquidationGrossValue(report);
-      const payableValue = getReportLiquidationEarnedValue(report);
-      existing.actividades += 1;
-      existing.totalBruto += grossValue;
-      if (report.tipo === "recorrido") {
-        existing.totalRecorridos += payableValue;
-      } else {
-        existing.totalNoRecorridos += grossValue;
-        const subtotalKey = `${report.grupoId}|${report.tecnicoId}`;
-        nonRecSubtotalByGroupAndUser.set(subtotalKey, (nonRecSubtotalByGroupAndUser.get(subtotalKey) || 0) + grossValue);
-        const discount = getReportLiquidationDiscount(report);
-        if (discount !== null) {
-          groupsWithCanonicalDiscount.add(report.grupoId);
-          canonicalDiscountByGroup.set(report.grupoId, (canonicalDiscountByGroup.get(report.grupoId) || 0) + discount);
-        }
+    (canonicalSummary?.technicians || []).forEach((row) => {
+      const techGroupId = groupIdByUser.get(row.tecnicoId);
+      if (techGroupId && summary.has(techGroupId)) {
+        const groupItem = summary.get(techGroupId)!;
+        groupItem.actividades += row.actividadesAprobadas;
+        groupItem.actividadesAprobadas += row.actividadesAprobadas;
+        groupItem.totalBruto += row.totalBruto;
+        groupItem.totalNoRecorridos += row.totalNoRecorridos;
+        groupItem.totalRecorridos += row.totalRecorridos;
+        groupItem.descuentoValor += row.descuentoValor;
+        groupItem.total += row.totalAprobado;
       }
 
-      summary.set(report.grupoId, existing);
-    });
-
-    nonRecSubtotalByGroupAndUser.forEach((base, key) => {
-      const [groupId, techId] = key.split("|");
-      const groupItem = summary.get(groupId);
-      if (!groupItem || groupsWithCanonicalDiscount.has(groupId)) return;
-      groupItem.descuentoValor += calculateDiscountValue(base, discountRecordsByUser.get(techId) || 0);
-    });
-
-    canonicalDiscountByGroup.forEach((discount, groupId) => {
-      const groupItem = summary.get(groupId);
-      if (groupItem) groupItem.descuentoValor = discount;
-    });
-
-    if (includeLeaderExtra) {
-      leaderExtraByTech.forEach((extraValue, liderId) => {
-        const leaderGroupId = leaderGroupByTech.get(liderId);
-        if (!leaderGroupId) return;
-
-        const groupItem = summary.get(leaderGroupId);
-        if (!groupItem) return;
-
-        groupItem.extraLider += extraValue;
-      });
-    }
-
-    summary.forEach((item) => {
-      item.total = item.totalBruto - item.descuentoValor + item.extraLider;
+      if (row.extraLider > 0) {
+        const extraGroupId = leaderGroupByTech.get(row.tecnicoId) || techGroupId;
+        if (extraGroupId && summary.has(extraGroupId)) {
+          const groupItem = summary.get(extraGroupId)!;
+          groupItem.extraLider += row.extraLider;
+          groupItem.total += row.extraLider;
+        }
+      }
     });
 
     return summary;
   };
 
-  const buildGroupDisplaySummary = (
-    seedGroups: WorkGroup[],
-    visibleReports: ActivityReport[],
-    payableReports: ActivityReport[],
-    includeLeaderExtra: boolean = false,
-  ) => {
-    const payableSummary = buildGroupSummary(payableReports, includeLeaderExtra);
-    const visibleCounts = new Map<string, number>();
+  // Resumen por técnico y comprobantes siempre desde el cálculo canónico.
+  // Usuarios inactivos sin líneas en el período se ocultan.
+  const liquidationUsers = users.filter(
+    (user) => user.rol !== "admin" && (user.estado === "activo" || hasPeriodLinesForUser(user.id)),
+  );
+  const techSummary = buildTechSummary(liquidationUsers, periodReports);
 
-    visibleReports.forEach((report) => {
-      visibleCounts.set(report.grupoId, (visibleCounts.get(report.grupoId) || 0) + 1);
-    });
-
-    const summary = new Map<string, GroupLiquidationDisplaySummary>();
-
-    seedGroups.forEach((group) => {
-      const payableData = payableSummary.get(group.id);
-      summary.set(group.id, {
-        nombre: payableData?.nombre || group.nombre,
-        actividades: payableData?.actividades || 0,
-        actividadesVisibles: visibleCounts.get(group.id) || 0,
-        actividadesAprobadas: payableData?.actividades || 0,
-        totalBruto: payableData?.totalBruto || 0,
-        totalNoRecorridos: payableData?.totalNoRecorridos || 0,
-        totalRecorridos: payableData?.totalRecorridos || 0,
-        extraLider: payableData?.extraLider || 0,
-        descuentoValor: payableData?.descuentoValor || 0,
-        total: payableData?.total || 0,
-      });
-    });
-
-    visibleCounts.forEach((actividadesVisibles, groupId) => {
-      const existing = summary.get(groupId);
-      if (!existing) return;
-      existing.actividadesVisibles = actividadesVisibles;
-    });
-
-    return summary;
-  };
-
-  // Resumen por técnico basado en reportes_actividad
-  const liquidationUsers = users.filter((user) => user.rol !== "admin");
-  const canonicalTechSummary = (() => {
-    if (!canonicalSummary) return null;
-    const rowsByUser = new Map(canonicalSummary.technicians.map((row) => [row.tecnicoId, row]));
-    const summary = new Map<string, TechLiquidationDisplaySummary>();
-    liquidationUsers.forEach((tech) => {
-      const row = rowsByUser.get(tech.id);
-      summary.set(tech.id, {
-        nombre: row?.nombre || `${tech.nombre} ${tech.apellido}`,
-        actividades: row?.actividadesAprobadas || 0,
-        actividadesVisibles: periodReports.filter((report) => report.tecnicoId === tech.id).length,
-        actividadesAprobadas: row?.actividadesAprobadas || 0,
-        totalBruto: row?.totalBruto || 0,
-        totalNoRecorridos: row?.totalNoRecorridos || 0,
-        totalRecorridos: row?.totalRecorridos || 0,
-        pendiente: row?.totalPendiente || 0,
-        recorridosPendientes: row?.totalRecorridosPendientes || 0,
-        extraLider: row?.extraLider || 0,
-        extraLiderPendiente: row?.extraLiderPendiente || 0,
-        descuentoPorcentaje: row && row.totalNoRecorridos > 0
-          ? Math.round((row.descuentoValor / row.totalNoRecorridos) * 100)
-          : 0,
-        descuentoValor: row?.descuentoValor || 0,
-        total: row?.total || 0,
-      });
-    });
-    return summary;
-  })();
-
-  const techSummary = canonicalTechSummary || buildTechDisplaySummary(liquidationUsers, periodReports, liquidablePeriodReports, true);
-
-  const totalPeriod = canonicalSummary
-    ? canonicalSummary.totals.total
-    : Array.from(techSummary.values()).reduce((sum, t) => sum + t.total, 0);
-  const totalPendingPeriod = canonicalSummary?.totals.totalPendiente || 0;
-  const totalPenaltyPeriod = canonicalSummary
-    ? canonicalSummary.totals.descuentoValor
-    : Array.from(techSummary.values()).reduce((sum, t) => sum + t.descuentoValor, 0);
+  const totalPeriod = canonicalSummary?.totals.total ?? 0;
+  const totalPendingPeriod = canonicalSummary?.totals.totalPendiente ?? 0;
+  const totalPenaltyPeriod = canonicalSummary?.totals.descuentoValor ?? 0;
 
   const applyStableReportOrder = (reports: ActivityReport[]) => {
     reports.forEach((report) => {
@@ -1077,9 +881,7 @@ export default function LiquidacionPage() {
     return matchTechnician && matchGroup;
   });
 
-  const filteredTechPayableReports = filteredTechTabReports.filter(isApprovedLiquidationReport);
-
-  const filteredTechSummary = buildTechDisplaySummary(filteredTechUsers, filteredTechTabReports, filteredTechPayableReports, true);
+  const filteredTechSummary = buildTechSummary(filteredTechUsers, periodReports);
 
   const filteredTechEntries = applyStableTechOrder(Array.from(filteredTechSummary.entries()));
 
@@ -1098,9 +900,7 @@ export default function LiquidacionPage() {
     return !normalizedGroupTabSearch || groupName.includes(normalizedGroupTabSearch) || leaderName.includes(normalizedGroupTabSearch);
   });
 
-  const filteredGroupPayableReports = filteredGroupReports.filter(isApprovedLiquidationReport);
-
-  const filteredGroupSummary = buildGroupDisplaySummary(filteredGroups, filteredGroupReports, filteredGroupPayableReports, true);
+  const filteredGroupSummary = buildGroupSummary(filteredGroups, periodReports);
 
   const filteredGroupEntries = applyStableGroupOrder(Array.from(filteredGroupSummary.entries()));
 
@@ -1116,6 +916,28 @@ export default function LiquidacionPage() {
   const getComprobanteReportsForTechnician = (technicianId: string) =>
     liquidablePeriodReports.filter((report) => report.tecnicoId === technicianId);
 
+  const getCanonicalReceiptConcepts = (technicianId: string, payableReportsForTech: ActivityReport[]) => {
+    const canonicalRow = canonicalTechById.get(technicianId);
+    const hasPayableReports = payableReportsForTech.length > 0;
+    const approvedVisitGross = payableReportsForTech
+      .filter((report) => report.tipo === "visita_tecnica")
+      .reduce((sum, report) => sum + getReportLiquidationGrossValue(report), 0);
+    const approvedRouteGross = hasPayableReports
+      ? payableReportsForTech
+          .filter((report) => report.tipo === "recorrido")
+          .reduce((sum, report) => sum + getReportLiquidationGrossValue(report), 0)
+      : undefined;
+    return calculateReceiptConcepts({
+      totalNoRecorridosAprobados: Number(canonicalRow?.totalNoRecorridosAprobados ?? 0),
+      totalRecorridos: Number(canonicalRow?.totalRecorridos ?? 0),
+      descuentoValor: Number(canonicalRow?.descuentoValor ?? 0),
+      extraLider: Number(canonicalRow?.extraLider ?? 0),
+      total: Number(canonicalRow?.total ?? 0),
+      approvedVisitGross,
+      approvedRouteGross,
+    });
+  };
+
   const filteredComprobanteUsers = liquidationUsers.filter((user) => {
     const techFullName = normalizeSearchValue(`${user.nombre} ${user.apellido}`);
     const matchTechnician = !normalizedComprobanteSearch || techFullName.includes(normalizedComprobanteSearch);
@@ -1124,9 +946,7 @@ export default function LiquidacionPage() {
     return matchTechnician && matchGroup;
   });
 
-  const filteredComprobantePayableReports = filteredComprobanteReports;
-
-  const filteredComprobanteSummary = buildTechDisplaySummary(filteredComprobanteUsers, filteredComprobanteReports, filteredComprobantePayableReports, true);
+  const filteredComprobanteSummary = buildTechSummary(filteredComprobanteUsers, periodReports);
 
   const filteredComprobanteEntries = applyStableTechOrder(Array.from(filteredComprobanteSummary.entries()));
 
@@ -1161,8 +981,11 @@ export default function LiquidacionPage() {
     setDeletingReportId(reportToDelete.id);
     try {
       await deleteReporteActividadAdmin(reportToDelete.id);
-      const updatedReports = await getReportesActividad({ periodoId: selectedPeriodId });
-      setActReports(updatedReports);
+      clearDataRequestCache();
+      await Promise.all([
+        loadPeriodReports(selectedPeriodId),
+        loadCanonicalSummary(selectedPeriodId),
+      ]);
       setReportToDelete(null);
     } catch (err) {
       console.error("Error eliminando actividad de liquidación:", err);
@@ -1193,11 +1016,8 @@ export default function LiquidacionPage() {
       const pdfAuxilioReports = pdfReports.filter((r) => !isRouteBonusReport(r));
       const pdfRouteBonusReports = pdfReports.filter(isRouteBonusReport);
       const pdfDiscountByReport = getAttendanceDiscountByReport(pdfReports);
-      const pdfAuxilio = pdfAuxilioReports.reduce((sum, report) => sum + getReportLiquidationGrossValue(report), 0);
-      const pdfAuxilioDiscount = pdfAuxilioReports.reduce((sum, report) => sum + (pdfDiscountByReport.get(report.id) || 0), 0);
-      const pdfRouteBonus = pdfRouteBonusReports.reduce((sum, report) => sum + getReportLiquidationGrossValue(report), 0);
-      const pdfRouteBonusDiscount = pdfRouteBonusReports.reduce((sum, report) => sum + (pdfDiscountByReport.get(report.id) || 0), 0);
-      const pdfExtraLider = leaderExtraByTech.get(selectedTechId) || 0;
+      const concepts = getCanonicalReceiptConcepts(selectedTechId, pdfReports);
+      assertReceiptConceptsReconcile(concepts);
 
       generateComprobantePDF({
         empresa: "SOLUCIONES & AUTOMATIZACIONES S.A.S.",
@@ -1217,11 +1037,11 @@ export default function LiquidacionPage() {
           valor: getReportLiquidationGrossValue(report),
           descuento: pdfDiscountByReport.get(report.id) || 0,
         })),
-        totalAuxilio: pdfAuxilio,
-        totalDescuentoTardanza: pdfAuxilioDiscount + pdfRouteBonusDiscount,
-        totalRodamiento: pdfRouteBonus,
-        totalExtraLider: pdfExtraLider,
-        grandTotal: pdfAuxilio - pdfAuxilioDiscount + pdfRouteBonus - pdfRouteBonusDiscount + pdfExtraLider,
+        totalAuxilio: concepts.totalAuxilio,
+        totalDescuentoTardanza: concepts.totalDescuentoTardanza,
+        totalRodamiento: concepts.totalRodamiento,
+        totalExtraLider: concepts.totalExtraLider,
+        grandTotal: concepts.grandTotal,
       });
     } catch (err) {
       console.error("Error generando comprobante PDF:", err);
@@ -1249,9 +1069,14 @@ export default function LiquidacionPage() {
       const payableReports = periodReports.filter(isApprovedLiquidationReport);
       const summaryByTechnician = new Map(freshSummary.technicians.map((row) => [row.tecnicoId, row]));
       const usersById = new Map(freshUsers.map((user) => [user.id, user]));
-      const visitNetByTechnician = payableReports.reduce<Map<string, number>>((acc, report) => {
+      const visitGrossByTechnician = payableReports.reduce<Map<string, number>>((acc, report) => {
         if (report.tipo !== "visita_tecnica") return acc;
-        acc.set(report.tecnicoId, (acc.get(report.tecnicoId) || 0) + getReportLiquidationEarnedValue(report));
+        acc.set(report.tecnicoId, (acc.get(report.tecnicoId) || 0) + getReportLiquidationGrossValue(report));
+        return acc;
+      }, new Map());
+      const routeGrossByTechnician = payableReports.reduce<Map<string, number>>((acc, report) => {
+        if (report.tipo !== "recorrido") return acc;
+        acc.set(report.tecnicoId, (acc.get(report.tecnicoId) || 0) + getReportLiquidationGrossValue(report));
         return acc;
       }, new Map());
 
@@ -1264,15 +1089,25 @@ export default function LiquidacionPage() {
       const summaryRows = [...technicianIds].map((technicianId) => {
         const summary = summaryByTechnician.get(technicianId);
         const user = usersById.get(technicianId);
-        const visitNet = visitNetByTechnician.get(technicianId) || 0;
+        const concepts = calculateReceiptConcepts({
+          totalNoRecorridosAprobados: Number(summary?.totalNoRecorridosAprobados || 0),
+          totalRecorridos: Number(summary?.totalRecorridos || 0),
+          descuentoValor: Number(summary?.descuentoValor || 0),
+          extraLider: Number(summary?.extraLider || 0),
+          total: Number(summary?.total || 0),
+          approvedVisitGross: visitGrossByTechnician.get(technicianId) || 0,
+          approvedRouteGross: routeGrossByTechnician.has(technicianId)
+            ? routeGrossByTechnician.get(technicianId)
+            : undefined,
+        });
         return {
           Nombre: summary?.nombre || `${user?.nombre || ""} ${user?.apellido || ""}`.trim(),
           Cédula: summary?.cedula?.trim() || user?.cedula?.trim() || "",
-          "Auxilio extralegal": Number(summary?.totalNoRecorridosAprobados || 0) - visitNet,
-          "Descuento por tardanza": Number(summary?.descuentoValor || 0),
-          "Bono por recorrido y visitas": Number(summary?.totalRecorridos || 0) + visitNet,
-          "Extra líder": Number(summary?.extraLider || 0),
-          "Total neto": Number(summary?.total || 0),
+          "Auxilio extralegal": concepts.totalAuxilio,
+          "Descuento por tardanza": concepts.totalDescuentoTardanza,
+          "Bono por recorrido y visitas": concepts.totalRodamiento,
+          "Extra líder": concepts.totalExtraLider,
+          "Total neto": concepts.grandTotal,
         };
       });
 
@@ -1359,6 +1194,21 @@ export default function LiquidacionPage() {
     const canonicalTotal = Number(freshSummary.totals.total || 0);
     if (Math.abs(exportedTotal - canonicalTotal) > 1) {
       throw new Error(`La suma exportada (${exportedTotal}) no coincide con el total canónico (${canonicalTotal}).`);
+    }
+    const exportedConceptsTotal = summaryTotal.auxilio + summaryTotal.recorrido - summaryTotal.descuento + summaryTotal.extra;
+    if (Math.abs(exportedConceptsTotal - exportedTotal) > 1) {
+      throw new Error(`Los conceptos exportados (${exportedConceptsTotal}) no suman al total neto (${exportedTotal}).`);
+    }
+    for (const row of summaryRows) {
+      const rowConceptsTotal =
+        Number(row["Auxilio extralegal"] || 0)
+        + Number(row["Bono por recorrido y visitas"] || 0)
+        - Number(row["Descuento por tardanza"] || 0)
+        + Number(row["Extra líder"] || 0);
+      const rowNet = Number(row["Total neto"] || 0);
+      if (Math.abs(rowConceptsTotal - rowNet) > 1) {
+        throw new Error(`El comprobante de ${row.Nombre} no concilia (${rowConceptsTotal} vs ${rowNet}).`);
+      }
     }
 
     setUsers(freshUsers);
@@ -1448,7 +1298,15 @@ export default function LiquidacionPage() {
               </SelectContent>
             </Select>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              variant="outline"
+              className="gap-2 border-gold/40 text-gold hover:bg-gold/10"
+              onClick={handleOpenCreatePeriod}
+            >
+              <Plus className="h-4 w-4" />
+              Crear período siguiente
+            </Button>
             <Button
               variant="outline"
               className="gap-2 border-cyan-neon/40 text-cyan-neon"
@@ -1461,7 +1319,7 @@ export default function LiquidacionPage() {
             <Button
               variant="outline"
               className="gap-2 border-border/50 text-foreground/80"
-              disabled={!hasSelectedPeriod}
+              disabled={!hasSelectedPeriod || !canonicalSummary}
               onClick={() => {
                 const tipoLabels: Record<string, string> = { mantenimiento_preventivo: "Mant. Preventivo", visita_tecnica: "Recorrido vista", recorrido: "Recorrido", actividad_grupal: "Act. Grupal" };
                 const activityRows = liquidablePeriodReports.map((r) => {
@@ -1517,7 +1375,10 @@ export default function LiquidacionPage() {
             </Button>
             {selectedPeriod?.estado === "abierto" && (
               <Button
-                onClick={() => setCloseDialogOpen(true)}
+                onClick={() => {
+                  setClosePeriodError(null);
+                  setCloseDialogOpen(true);
+                }}
                 className="gap-2 bg-gold hover:bg-gold-dark text-background font-semibold"
               >
                 <Lock className="h-4 w-4" />
@@ -1527,7 +1388,14 @@ export default function LiquidacionPage() {
           </div>
         </div>
 
-        {hasSelectedPeriod ? (
+        {hasSelectedPeriod ? (!canonicalSummary && canonicalSummaryLoading) ? (
+          <AdminPageLoader
+            title="Cargando liquidación canónica"
+            message="Estamos calculando los totales oficiales del período seleccionado."
+            statsCount={4}
+            rows={6}
+          />
+        ) : (
           <>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-6">
               <Card className="border-border/50 bg-card/80">
@@ -1616,13 +1484,11 @@ export default function LiquidacionPage() {
               <CardContent>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
                   {(() => {
-                    const approvedReports = liquidablePeriodReports;
                     const totalAprobado = totalPeriod;
                     const recorridos = periodRouteReports;
-                    const totalRecorridos = canonicalSummary?.totals.totalRecorridos
-                      || recorridos.reduce((s, r) => s + getReportLiquidationEarnedValue(r), 0);
+                    const totalRecorridos = canonicalSummary?.totals.totalRecorridos ?? 0;
 
-                    const approvedActivityCount = canonicalSummary?.totals.actividadesAprobadas ?? approvedReports.length;
+                    const approvedActivityCount = canonicalSummary?.totals.actividadesAprobadas ?? 0;
 
                     return (
                       <>
@@ -2151,16 +2017,12 @@ export default function LiquidacionPage() {
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
                 {filteredComprobanteEntries.map(([techId, data]) => {
                   const techReports = filteredComprobanteReports.filter((r) => r.tecnicoId === techId);
-                  const auxilioReports = techReports.filter((r) => !isRouteBonusReport(r));
-                  const routeBonusReports = techReports.filter(isRouteBonusReport);
-                  const discountByReport = getAttendanceDiscountByReport(techReports);
-                  const auxilioBruto = auxilioReports.reduce((sum, report) => sum + getReportLiquidationGrossValue(report), 0);
-                  const auxilioDiscount = auxilioReports.reduce((sum, report) => sum + (discountByReport.get(report.id) || 0), 0);
-                  const routeBonusGross = routeBonusReports.reduce((sum, report) => sum + getReportLiquidationGrossValue(report), 0);
-                  const routeBonusDiscount = routeBonusReports.reduce((sum, report) => sum + (discountByReport.get(report.id) || 0), 0);
-                  const totalDescuento = auxilioDiscount + routeBonusDiscount;
-                  const extraLider = leaderExtraByTech.get(techId) || 0;
-                  const totalComprobante = auxilioBruto + routeBonusGross - totalDescuento + extraLider;
+                  const concepts = getCanonicalReceiptConcepts(techId, techReports);
+                  const auxilioConcept = concepts.totalAuxilio;
+                  const routeBonusConcept = concepts.totalRodamiento;
+                  const totalDescuento = concepts.totalDescuentoTardanza;
+                  const extraLider = concepts.totalExtraLider;
+                  const totalComprobante = concepts.grandTotal;
 
                   return (
                     <Card
@@ -2187,7 +2049,7 @@ export default function LiquidacionPage() {
                               <Sparkles className="h-3.5 w-3.5 text-cyan-neon" />
                               AUXILIO EXTRALEGAL
                             </span>
-                            <span className="font-semibold text-gold">{formatCurrency(auxilioBruto)}</span>
+                            <span className="font-semibold text-gold">{formatCurrency(auxilioConcept)}</span>
                           </div>
                           {totalDescuento > 0 && (
                             <div className="flex items-center justify-between text-sm">
@@ -2198,13 +2060,13 @@ export default function LiquidacionPage() {
                               <span className="font-semibold text-red-400">-{formatCurrency(totalDescuento)}</span>
                             </div>
                           )}
-                          {routeBonusGross > 0 && (
+                          {routeBonusConcept > 0 && (
                             <div className="flex items-center justify-between text-sm">
                               <span className="flex items-center gap-1.5 text-muted-foreground">
                                 <Bike className="h-3.5 w-3.5 text-emerald-400" />
-                                BONO POR RECORRIDO Y VISITAS · BRUTO
+                                BONO POR RECORRIDO Y VISITAS
                               </span>
-                              <span className="font-semibold text-emerald-400">{formatCurrency(routeBonusGross)}</span>
+                              <span className="font-semibold text-emerald-400">{formatCurrency(routeBonusConcept)}</span>
                             </div>
                           )}
                           {extraLider > 0 && (
@@ -2250,14 +2112,97 @@ export default function LiquidacionPage() {
         )}
       </div>
 
-      <Dialog open={closeDialogOpen} onOpenChange={setCloseDialogOpen}>
+      <Dialog
+        open={createPeriodOpen}
+        onOpenChange={(open) => {
+          setCreatePeriodOpen(open);
+          if (!open) setCreatePeriodError(null);
+        }}
+      >
+        <DialogContent className="bg-card border-border sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-foreground">Crear período siguiente</DialogTitle>
+            <DialogDescription className="text-muted-foreground">
+              El período debe iniciar al día siguiente del fin del último período para no dejar días sin cubrir.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleCreatePeriod} className="space-y-4">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label htmlFor="new-period-start" className="text-xs font-medium text-foreground">
+                  Fecha inicio
+                </label>
+                <Input
+                  id="new-period-start"
+                  type="date"
+                  value={newPeriodStart}
+                  onChange={(event) => {
+                    setNewPeriodStart(event.target.value);
+                    setCreatePeriodError(null);
+                  }}
+                  className="bg-secondary/50 border-border/50"
+                  required
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="new-period-end" className="text-xs font-medium text-foreground">
+                  Fecha fin
+                </label>
+                <Input
+                  id="new-period-end"
+                  type="date"
+                  value={newPeriodEnd}
+                  onChange={(event) => {
+                    setNewPeriodEnd(event.target.value);
+                    setCreatePeriodError(null);
+                  }}
+                  className="bg-secondary/50 border-border/50"
+                  required
+                />
+              </div>
+            </div>
+            {createPeriodError && (
+              <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
+                {createPeriodError}
+              </div>
+            )}
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => setCreatePeriodOpen(false)}
+                disabled={creatingPeriod}
+                className="text-muted-foreground"
+              >
+                Cancelar
+              </Button>
+              <Button
+                type="submit"
+                disabled={creatingPeriod}
+                className="gap-2 bg-gold hover:bg-gold-dark text-background font-semibold"
+              >
+                {creatingPeriod ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+                {creatingPeriod ? "Creando..." : "Crear período"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={closeDialogOpen}
+        onOpenChange={(open) => {
+          setCloseDialogOpen(open);
+          if (!open) setClosePeriodError(null);
+        }}
+      >
         <DialogContent className="bg-card border-border sm:max-w-md">
           <DialogHeader>
             <DialogTitle className="text-foreground">Cerrar Período de Liquidación</DialogTitle>
           </DialogHeader>
           {(() => {
             const pendingReports = actReports.filter(
-              (r) => r.periodoId === selectedPeriodId && r.estadoAprobacionLider === "pendiente"
+              (r) => r.periodoId === selectedPeriodId && r.liquidacionEstado === "pendiente"
             );
 
             return (
@@ -2301,6 +2246,12 @@ export default function LiquidacionPage() {
                         Estos informes no han sido aprobados y su valor se trasladará como pendiente de pago al siguiente período.
                       </p>
                     </div>
+                  </div>
+                )}
+
+                {closePeriodError && (
+                  <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
+                    {closePeriodError}
                   </div>
                 )}
 
@@ -2396,15 +2347,20 @@ export default function LiquidacionPage() {
             const routeBonusReports = techReportsForComprobante.filter(isRouteBonusReport);
             const discountByReport = getAttendanceDiscountByReport(techReportsForComprobante);
 
-            const auxilioTotal = auxilioReports.reduce((sum, report) => sum + getReportLiquidationGrossValue(report), 0);
-            const descuentoAuxilio = auxilioReports.reduce((sum, report) => sum + (discountByReport.get(report.id) || 0), 0);
-            const routeBonusTotal = routeBonusReports.reduce((sum, report) => sum + getReportLiquidationGrossValue(report), 0);
-            const descuentoVisitas = routeBonusReports.reduce((sum, report) => sum + (discountByReport.get(report.id) || 0), 0);
-            const routeBonusNet = routeBonusTotal - descuentoVisitas;
-            const auxilioNeto = auxilioTotal - descuentoAuxilio;
-            const extraLider = leaderExtraByTech.get(selectedTechId) || 0;
-            const totalDescuento = descuentoAuxilio + descuentoVisitas;
-            const grandTotal = auxilioNeto + routeBonusNet + extraLider;
+            const concepts = getCanonicalReceiptConcepts(selectedTechId, techReportsForComprobante);
+            const auxilioBruto = concepts.totalAuxilio;
+            const rodamientoBruto = concepts.totalRodamiento;
+            const extraLider = concepts.totalExtraLider;
+            const totalDescuento = concepts.totalDescuentoTardanza;
+            const grandTotal = concepts.grandTotal;
+            const descuentoVisitas = auxilioBruto <= 0
+              ? totalDescuento
+              : rodamientoBruto <= 0
+                ? 0
+                : Math.min(totalDescuento, routeBonusReports.reduce((sum, report) => sum + (discountByReport.get(report.id) || 0), 0));
+            const descuentoAuxilio = Math.max(0, Math.round(((totalDescuento - descuentoVisitas) + Number.EPSILON) * 100) / 100);
+            const auxilioNeto = Math.max(0, Math.round(((auxilioBruto - descuentoAuxilio) + Number.EPSILON) * 100) / 100);
+            const routeBonusNet = Math.max(0, Math.round(((rodamientoBruto - descuentoVisitas) + Number.EPSILON) * 100) / 100);
 
             return (
               <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden pr-1">
@@ -2531,7 +2487,7 @@ export default function LiquidacionPage() {
                             Subtotal Auxilio Extralegal por Productividad y Respaldo Digital
                           </TableCell>
                           <TableCell className="text-right font-bold text-gold">
-                            {formatCurrency(auxilioTotal)}
+                            {formatCurrency(auxilioBruto)}
                           </TableCell>
                         </TableRow>
                         {descuentoAuxilio > 0 && (
@@ -2573,7 +2529,7 @@ export default function LiquidacionPage() {
                           </div>
                           <div className="text-right">
                             <p className="text-muted-foreground">Auxilio de rodamiento</p>
-                            <p className="font-bold text-emerald-400">{formatCurrency(routeBonusTotal)}</p>
+                            <p className="font-bold text-emerald-400">{formatCurrency(rodamientoBruto)}</p>
                           </div>
                         </div>
                         <div className="mt-4 overflow-x-auto">
@@ -2603,7 +2559,7 @@ export default function LiquidacionPage() {
                               )}
                               <TableRow className="border-border/30 bg-emerald-500/5">
                                 <TableCell colSpan={4} className="text-xs font-bold text-foreground">Subtotal Auxilio de Rodamiento y Movilización Operativa</TableCell>
-                                <TableCell className="text-right font-bold text-emerald-400">{formatCurrency(routeBonusTotal)}</TableCell>
+                                <TableCell className="text-right font-bold text-emerald-400">{formatCurrency(rodamientoBruto)}</TableCell>
                               </TableRow>
                               {descuentoVisitas > 0 && (
                                 <TableRow className="border-border/30 bg-red-500/5">
@@ -2626,11 +2582,11 @@ export default function LiquidacionPage() {
                   <div className="border-t border-border/50 pt-3 space-y-2">
                     <div className="flex justify-between text-sm">
                       <span className="text-muted-foreground">Subtotal Auxilio Extralegal por Productividad</span>
-                      <span className="font-medium text-foreground">{formatCurrency(auxilioTotal)}</span>
+                      <span className="font-medium text-foreground">{formatCurrency(auxilioBruto)}</span>
                     </div>
                     <div className="flex justify-between text-sm">
                       <span className="text-muted-foreground">Subtotal Auxilio de Rodamiento y Movilización Operativa</span>
-                      <span className="font-medium text-emerald-400">{formatCurrency(routeBonusTotal)}</span>
+                      <span className="font-medium text-emerald-400">{formatCurrency(rodamientoBruto)}</span>
                     </div>
                     {totalDescuento > 0 && (
                       <div className="flex justify-between text-sm">
@@ -2650,9 +2606,12 @@ export default function LiquidacionPage() {
                     </div>
                   </div>
 
-                  <div className="mt-4 p-2 rounded border border-border/30 bg-secondary/10">
+                  <div className="mt-4 p-2 rounded border border-border/30 bg-secondary/10 space-y-1">
                     <p className="text-[9px] text-muted-foreground leading-relaxed">
                       <strong>DECLARACIÓN DE CONFORMIDAD (CLÁUSULA TERCERA Y OTROSÍ - ART. 128 C.S.T.):</strong> Este pago se realiza bajo los términos de la Cláusula Tercera del contrato de trabajo y su Otrosí vigente (Pagos No Constitutivos de Salario - Art. 128 C.S.T. y Ley 1393 de 2010). Los valores aquí descritos corresponden al Auxilio Extralegal por Productividad y Respaldo Digital (condicionado al reporte y trazabilidad en la aplicación corporativa) y al Auxilio de Rodamiento y Movilización Operativa (otorgado como medio de transporte y herramienta de trabajo indispensable para el desempeño de las funciones, sin enriquecer el patrimonio del trabajador), por lo cual no constituyen salario, factor prestacional ni base de aportes (IBC).
+                    </p>
+                    <p className="text-[9px] text-muted-foreground leading-relaxed">
+                      Nota: En actividades con reparto por montos o porcentajes redondeados a 2 decimales, puede presentarse una diferencia de redondeo de hasta $1 por participante.
                     </p>
                   </div>
                   <div className="grid grid-cols-2 gap-8 pt-8 mt-4 border-t border-border/50">

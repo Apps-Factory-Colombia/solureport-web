@@ -844,6 +844,16 @@ export function generateComprobantePDF(data: {
   if (!employeeDocument) {
     throw new Error("Completa la cédula del trabajador antes de generar el comprobante.");
   }
+  const conceptsTotal =
+    Number(data.totalAuxilio || 0)
+    + Number(data.totalRodamiento || 0)
+    - Number(data.totalDescuentoTardanza || 0)
+    + Number(data.totalExtraLider || 0);
+  if (Math.abs(conceptsTotal - Number(data.grandTotal || 0)) > 1) {
+    throw new Error(
+      `Los conceptos del comprobante (${conceptsTotal}) no suman el total a pagar (${data.grandTotal}).`,
+    );
+  }
 
   const doc = new jsPDF();
   const pageWidth = doc.internal.pageSize.getWidth();

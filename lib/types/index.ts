@@ -96,6 +96,7 @@ export interface Maintenance {
   participantes?: MaintenanceParticipant[];
   fechaCreacion: string;
   fechaCierre?: string;
+  adminCompletadoAt?: string;
 }
 
 export interface MaintenanceReport {
@@ -382,6 +383,8 @@ export type TipoRecorrido = "normal" | "con_herramienta";
 
 export interface ActivityReport {
   id: string;
+  actividadOperativaId?: string;
+  participanteId?: string;
   codigoRegistro?: string;
   tipo: TipoInforme;
   mantenimientoId?: string;
