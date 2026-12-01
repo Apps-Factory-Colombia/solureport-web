@@ -24,7 +24,7 @@ import { getUsuarios } from "@/lib/data/services/usuarios";
 import { getConfiguracion, updateConfiguracion } from "@/lib/data/services/configuracion";
 import { getPeriodos } from "@/lib/data/services/liquidacion";
 import { updateLlegada } from "@/lib/data/services/llegadas";
-import { AttendanceDayResponse, AttendanceHistoryResponse, AttendanceMemosResponse, createAttendanceMemo, getAttendanceDay, getAttendanceFortnightly, getAttendanceHistory, getAttendanceMemos, updateAttendanceMemo } from "@/lib/data/services/asistencia";
+import { AttendanceDayResponse, AttendanceHistoryResponse, AttendanceMemosResponse, AttendanceMemoPeriodPreview, createAttendanceMemo, createAttendanceMemosForPeriod, getAttendanceDay, getAttendanceFortnightly, getAttendanceHistory, getAttendanceMemos, previewAttendanceMemosForPeriod, updateAttendanceMemo } from "@/lib/data/services/asistencia";
 import { cn } from "@/lib/utils";
 
 type AttendanceRow = AttendanceDayResponse["records"][number];
@@ -140,6 +140,13 @@ function statusMeta(row: AttendanceRow) {
   return { label: "A tiempo", className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300", icon: CheckCircle2 };
 }
 
+function attendanceMemoCategoryLabel(category?: string) {
+  if (category === "tardanza_leve") return "Tardanza";
+  if (category === "tardanza_mayor") return "Tardanza mayor";
+  if (category === "reposicion") return "Fuera del corte";
+  return category || "Incidencia";
+}
+
 function SummaryCard({ label, value, detail, tone, icon: Icon }: { label: string; value: string | number; detail?: string; tone: string; icon: typeof Clock3 }) {
   return (
     <Card className="border-border/50 bg-card/70 shadow-none">
@@ -195,6 +202,10 @@ export default function LlegadasPage() {
   const [attendanceSaving, setAttendanceSaving] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [memoSaving, setMemoSaving] = useState(false);
+  const [bulkMemoPreparing, setBulkMemoPreparing] = useState(false);
+  const [bulkMemoSaving, setBulkMemoSaving] = useState(false);
+  const [bulkMemoOpen, setBulkMemoOpen] = useState(false);
+  const [bulkMemoPreview, setBulkMemoPreview] = useState<AttendanceMemoPeriodPreview | null>(null);
   const [notice, setNotice] = useState("");
   const [memoDraft, setMemoDraft] = useState<AttendanceMemoDraft | null>(null);
   const [memoDraftTitle, setMemoDraftTitle] = useState(DEFAULT_MEMO_TITLE);
@@ -530,6 +541,58 @@ export default function LlegadasPage() {
     }
   };
 
+  const openBulkMemoPreview = async () => {
+    setBulkMemoPreparing(true);
+    setError("");
+    try {
+      // Fetch the complete selected period, not only the current name search.
+      const report = await getAttendanceFortnightly(fortnightMonth, fortnightHalf);
+      const preview = await previewAttendanceMemosForPeriod({
+        fechaInicio: report.fechaInicio,
+        fechaFin: report.fechaFin,
+      });
+      if (!preview.eventos) {
+        setNotice("No hay llegadas tarde ni registros fuera del corte para generar memorandos en este periodo.");
+        return;
+      }
+      setBulkMemoPreview(preview);
+      setBulkMemoOpen(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo preparar la generación de memorandos.");
+    } finally {
+      setBulkMemoPreparing(false);
+    }
+  };
+
+  const generateBulkMemos = async () => {
+    if (!bulkMemoPreview) return;
+    setBulkMemoSaving(true);
+    setError("");
+    try {
+      const result = await createAttendanceMemosForPeriod({
+        fechaInicio: bulkMemoPreview.fechaInicio,
+        fechaFin: bulkMemoPreview.fechaFin,
+      });
+      const omitidos = result.omitidosFirmados + result.omitidosAnulados + result.omitidosEliminados;
+      setBulkMemoOpen(false);
+      setBulkMemoPreview(null);
+      setMemoPage(1);
+      setMemoStatus("todos");
+      setMemoUserId(ALL_USERS);
+      setMemoPeriodId(ALL_PERIODS);
+      setMemoSearch("");
+      setMemoRefresh((value) => value + 1);
+      setActiveTab("memorandos");
+      setNotice(
+        `Proceso terminado: ${result.creados} memorandos nuevos, ${result.actualizados} actualizados y ${result.sinCambios} sin cambios.${omitidos ? ` ${omitidos} no se modificaron porque ya estaban firmados, anulados o eliminados.` : ""} Revisa los documentos antes de descargarlos o firmarlos.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudieron generar los memorandos del periodo.");
+    } finally {
+      setBulkMemoSaving(false);
+    }
+  };
+
   const downloadMemo = async (memo: AttendanceMemo) => {
     const user = users.find((item) => item.id === memo.usuarioId);
     const { generateAttendanceMemoPDF } = await import("@/lib/utils/attendance-pdf");
@@ -571,10 +634,13 @@ export default function LlegadasPage() {
         <div className="flex flex-col justify-between gap-3 md:flex-row md:items-end">
           <div><p className="text-sm text-muted-foreground">Control operativo y evidencia para liquidación</p><h2 className="mt-1 text-2xl font-semibold tracking-tight">Asistencia</h2></div>
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" onClick={refresh} disabled={dayLoading || historyLoading || fortnightLoading || memosLoading}>
+            <Button variant="outline" size="sm" onClick={refresh} disabled={dayLoading || historyLoading || fortnightLoading || memosLoading || bulkMemoPreparing || bulkMemoSaving}>
               <RefreshCw className={cn("h-4 w-4", (dayLoading || historyLoading || fortnightLoading || memosLoading) && "animate-spin")} />Actualizar
             </Button>
             {activeTab === "quincena" && fortnight && <>
+              <Button variant="outline" size="sm" onClick={openBulkMemoPreview} disabled={bulkMemoPreparing || bulkMemoSaving || fortnightLoading}>
+                <FileText className="h-4 w-4" />{bulkMemoPreparing ? "Revisando incidencias..." : "Preparar memorandos"}
+              </Button>
               <Button size="sm" onClick={async () => {
                 try {
                   const [allReport, { generateAttendanceFortnightlyPDF }] = await Promise.all([
@@ -595,7 +661,7 @@ export default function LlegadasPage() {
 
         <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as AttendanceTab)}>
           <TabsList className="w-full justify-start overflow-x-auto bg-card/70 p-1 sm:w-fit">
-            <TabsTrigger value="dia"><Clock3 className="h-4 w-4" />Día actual</TabsTrigger>
+            <TabsTrigger value="dia"><Clock3 className="h-4 w-4" />Por día</TabsTrigger>
             <TabsTrigger value="historial"><CalendarDays className="h-4 w-4" />Historial</TabsTrigger>
             <TabsTrigger value="quincena"><FileDown className="h-4 w-4" />Quincena</TabsTrigger>
             <TabsTrigger value="memorandos"><FileText className="h-4 w-4" />Memorandos</TabsTrigger>
@@ -605,7 +671,25 @@ export default function LlegadasPage() {
           <TabsContent value="dia" className="space-y-4">
             <DayToolbar date={selectedDate} setDate={(value) => { setSelectedDate(value); setDayPage(1); }} search={daySearch} setSearch={(value) => { setDaySearch(value); setDayPage(1); }} status={dayStatus} setStatus={(value) => { setDayStatus(value); setDayPage(1); }} />
             <SummaryGrid summary={summary} />
-            <AttendanceTable title="Asistencia del día" subtitle={`Jornada del ${formatLongDate(selectedDate)}`} rows={filteredDayRows} loading={dayLoading} page={dayPage} onPageChange={setDayPage} total={filteredDayRows.length} onSelect={setSelectedRecord} onEdit={openEdit} />
+            <AttendanceTable
+              title={selectedDate === getBogotaDate() ? "Asistencia de hoy" : `Asistencia · ${formatDate(selectedDate)}`}
+              subtitle={`Jornada del ${formatLongDate(selectedDate)}`}
+              rows={filteredDayRows}
+              loading={dayLoading}
+              page={dayPage}
+              onPageChange={setDayPage}
+              total={filteredDayRows.length}
+              onSelect={setSelectedRecord}
+              onEdit={openEdit}
+              emptyTitle={selectedDate > getBogotaDate() ? "La fecha seleccionada está en el futuro" : "No hay asistencia registrada para esta fecha"}
+              emptyDescription={selectedDate > getBogotaDate()
+                ? "Todavía no existen marcaciones para esa jornada."
+                : daySearch.trim() || dayStatus !== "todos"
+                  ? "No hay registros que coincidan con la búsqueda y el estado seleccionados. Limpia los filtros o cambia la fecha."
+                : selectedDate < getBogotaDate()
+                  ? "Solo se muestran marcaciones guardadas. Las ausencias históricas no se crean automáticamente para evitar registrar novedades incorrectas."
+                  : "Aún no hay marcaciones que coincidan con los filtros seleccionados."}
+            />
           </TabsContent>
 
           <TabsContent value="historial" className="space-y-4">
@@ -646,6 +730,7 @@ export default function LlegadasPage() {
               <MonthPicker value={fortnightMonth} onChange={(value) => { setFortnightMonth(value); setFortnightPage(1); }} />
               <div><Label>Periodo</Label><Select value={fortnightHalf} onValueChange={(value) => { setFortnightHalf(value as "primera" | "segunda"); setFortnightPage(1); }}><SelectTrigger className="mt-1 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="primera">1 al 15</SelectItem><SelectItem value="segunda">16 al cierre</SelectItem></SelectContent></Select></div>
               <SearchField label="Buscar trabajador en la quincena" value={fortnightSearch} onChange={(value) => { setFortnightSearch(value); setFortnightPage(1); }} placeholder="Escribe un nombre..." />
+              <p className="text-xs text-muted-foreground xl:col-span-4">Preparar memorandos crea borradores para tardanzas y llegadas fuera del corte; excluye los casos de “No reportó”.</p>
             </div>
             <FortnightView report={fortnight} loading={fortnightLoading} page={fortnightPage} onPageChange={setFortnightPage} onGenerateMemo={openMemoDraft} memoSaving={memoSaving} />
           </TabsContent>
@@ -659,7 +744,7 @@ export default function LlegadasPage() {
               <div><Label>Corte de liquidación</Label><Select value={memoPeriodId} onValueChange={(value) => { setMemoPeriodId(value); setMemoPage(1); }}><SelectTrigger className="mt-1 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value={ALL_PERIODS}>Todos los cortes</SelectItem>{periods.map((period) => <SelectItem key={period.id} value={period.id}>{periodLabel(period)}</SelectItem>)}<SelectItem value={NO_PERIOD}>Sin corte asociado</SelectItem></SelectContent></Select></div>
               <WorkerPicker label="Filtrar trabajador" users={eligibleUsers} value={memoUserId} onChange={(value) => { setMemoUserId(value); setMemoPage(1); }} clearValue={ALL_USERS} />
               <SearchField label="Buscar memorando" value={memoSearch} onChange={(value) => { setMemoSearch(value); setMemoPage(1); }} placeholder="Nombre, número o motivo..." />
-              <div><Label>Estado</Label><Select value={memoStatus} onValueChange={(value) => { setMemoStatus(value); setMemoPage(1); }}><SelectTrigger className="mt-1 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="todos">Todos excepto eliminados</SelectItem><SelectItem value="generado">Generado</SelectItem><SelectItem value="firmado">Firmado</SelectItem><SelectItem value="anulado">Anulado</SelectItem><SelectItem value="eliminados">Eliminados</SelectItem></SelectContent></Select></div>
+              <div><Label>Estado</Label><Select value={memoStatus} onValueChange={(value) => { setMemoStatus(value); setMemoPage(1); }}><SelectTrigger className="mt-1 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="todos">Todos excepto eliminados</SelectItem><SelectItem value="pendiente">Pendiente de revisión</SelectItem><SelectItem value="generado">Generado</SelectItem><SelectItem value="firmado">Firmado</SelectItem><SelectItem value="anulado">Anulado</SelectItem><SelectItem value="eliminados">Eliminados</SelectItem></SelectContent></Select></div>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gold/20 bg-gold/5 px-3 py-2 text-sm"><div><span className="font-medium text-gold">Vista activa:</span> {memoPeriodId === NO_PERIOD ? "Memorandos sin corte asociado" : periodLabel(selectedMemoPeriod)}</div><span className="text-xs text-muted-foreground">Los resultados y la paginación corresponden únicamente a esta vista.</span></div>
             <MemoList memos={memos} loading={memosLoading} total={memoTotal} page={memoPage} onPageChange={setMemoPage} onDownload={downloadMemo} onEdit={openMemoEdit} onUpdate={runMemoAction} />
@@ -687,6 +772,84 @@ export default function LlegadasPage() {
             <div><Label>Motivo / observación</Label><Textarea className="mt-1" value={attendanceReason} onChange={(event) => setAttendanceReason(event.target.value)} placeholder="Deja trazabilidad del ajuste..." /></div>
           </div>
           <DialogFooter><Button variant="outline" onClick={() => closeEdit(false)}>Cancelar</Button><Button onClick={saveEdit} disabled={attendanceSaving || !editingRecord}>{attendanceSaving ? "Guardando..." : "Guardar y recalcular"}</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={bulkMemoOpen} onOpenChange={(open) => {
+        setBulkMemoOpen(open);
+        if (!open && !bulkMemoSaving) setBulkMemoPreview(null);
+      }}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>Preparar memorandos del periodo</DialogTitle>
+            <p className="text-sm text-muted-foreground">
+              {bulkMemoPreview
+                ? `${formatDate(bulkMemoPreview.fechaInicio)} al ${formatDate(bulkMemoPreview.fechaFin)}`
+                : "Revisando el periodo seleccionado..."}
+            </p>
+          </DialogHeader>
+          {bulkMemoPreview && <>
+            <div className="grid grid-cols-2 gap-3 rounded-lg border border-border/60 bg-background/40 p-4 text-center sm:grid-cols-3">
+              <div><span className="block text-xl font-semibold">{bulkMemoPreview.trabajadores}</span><span className="text-xs text-muted-foreground">trabajadores</span></div>
+              <div><span className="block text-xl font-semibold">{bulkMemoPreview.eventos}</span><span className="text-xs text-muted-foreground">incidencias</span></div>
+              <div><span className="block text-xl font-semibold">{bulkMemoPreview.items.length}</span><span className="text-xs text-muted-foreground">memorandos/cortes</span></div>
+            </div>
+            <p className="text-sm text-muted-foreground">
+              Revisa las personas, fechas y novedades incluidas. Se consideran tardanzas y llegadas fuera del corte; no se agregan los casos “No reportó”. Los documentos firmados, anulados o eliminados se omitirán. Al confirmar, el servidor volverá a validar el periodo.
+            </p>
+            <div className="max-h-[45vh] space-y-3 overflow-y-auto pr-1">
+              {bulkMemoPreview.items.map((item) => {
+                const memoState = item.memoActual?.estado;
+                const action = item.memoActual?.eliminado
+                  ? "Se omitirá · eliminado"
+                  : memoState === "firmado"
+                    ? "Se omitirá · firmado"
+                    : memoState === "anulado"
+                      ? "Se omitirá · anulado"
+                      : item.memoActual
+                        ? `Se actualizará · ${item.memoActual.numero}`
+                        : "Se creará borrador";
+                const periodName = item.periodoFechaInicio && item.periodoFechaFin
+                  ? `${formatDate(item.periodoFechaInicio)} al ${formatDate(item.periodoFechaFin)}`
+                  : "Sin corte asociado";
+                return (
+                  <section key={`${item.usuarioId}-${item.periodoId || "sin-periodo"}`} className="rounded-lg border border-border/60 bg-background/30 p-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-medium">{item.nombre}</p>
+                        <p className="text-xs text-muted-foreground">
+                          Corte: {periodName} · {item.incidencias.length} {item.incidencias.length === 1 ? "incidencia" : "incidencias"}
+                        </p>
+                      </div>
+                      <Badge variant="outline">{action}</Badge>
+                    </div>
+                    <div className="mt-3 space-y-2 border-t border-border/40 pt-2">
+                      {item.incidencias.map((incident) => (
+                        <div key={incident.id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
+                          <span>
+                            <span className="font-medium">{formatDate(incident.fecha)}</span>
+                            {" · "}{attendanceMemoCategoryLabel(incident.categoria)}
+                            {" · "}{incident.horaLlegada || "Sin hora"}
+                            {incident.horaProgramada ? ` (programada ${incident.horaProgramada})` : ""}
+                          </span>
+                          <span className="text-muted-foreground">
+                            {incident.minutosRetraso} min tarde · {incident.minutosAdeudados} min adeudados · {incident.porcentaje}%
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                );
+              })}
+            </div>
+            <p className="text-xs text-muted-foreground">Los borradores no se firman ni se envían automáticamente. Podrás revisarlos y descargar su PDF desde la pestaña Memorandos.</p>
+          </>}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBulkMemoOpen(false)} disabled={bulkMemoSaving}>Cancelar</Button>
+            <Button onClick={generateBulkMemos} disabled={bulkMemoSaving || !bulkMemoPreview}>
+              <FileText className="h-4 w-4" />{bulkMemoSaving ? "Preparando..." : "Generar borradores"}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
@@ -783,8 +946,10 @@ function SearchField({ label, value, onChange, placeholder }: { label: string; v
 }
 
 function DayToolbar({ date, setDate, search, setSearch, status, setStatus }: { date: string; setDate: (value: string) => void; search: string; setSearch: (value: string) => void; status: StatusFilter; setStatus: (value: StatusFilter) => void }) {
+  const today = getBogotaDate();
+  const context = date > today ? "Fecha futura" : date === today ? "Jornada actual" : "Consulta histórica";
   return <div className="grid gap-3 rounded-xl border border-border/50 bg-card/60 p-3 lg:grid-cols-[auto_190px_minmax(220px,1fr)_170px] lg:items-end">
-    <div className="flex items-center justify-between gap-1 rounded-lg border border-border/40 px-1 py-0.5 lg:min-w-[270px]"><Button variant="ghost" size="icon-sm" aria-label="Día anterior" onClick={() => setDate(shiftDate(date, -1))}><ChevronLeft className="h-4 w-4" /></Button><div className="min-w-0 text-center"><p className="truncate text-sm font-medium capitalize">{formatLongDate(date)}</p><p className="text-[11px] text-muted-foreground">{date === getBogotaDate() ? "Jornada actual" : "Consulta histórica"}</p></div><Button variant="ghost" size="icon-sm" aria-label="Día siguiente" onClick={() => setDate(shiftDate(date, 1))}><ChevronRight className="h-4 w-4" /></Button></div>
+    <div className="flex items-center justify-between gap-1 rounded-lg border border-border/40 px-1 py-0.5 lg:min-w-[270px]"><Button variant="ghost" size="icon-sm" aria-label="Día anterior" onClick={() => setDate(shiftDate(date, -1))}><ChevronLeft className="h-4 w-4" /></Button><div className="min-w-0 text-center"><p className="truncate text-sm font-medium capitalize">{formatLongDate(date)}</p><p className="text-[11px] text-muted-foreground">{context}</p></div><Button variant="ghost" size="icon-sm" aria-label="Día siguiente" onClick={() => setDate(shiftDate(date, 1))}><ChevronRight className="h-4 w-4" /></Button></div>
     <DatePicker label="Fecha" value={date} onChange={setDate} />
     <SearchField label="Buscar trabajador" value={search} onChange={setSearch} placeholder="Nombre u observación..." />
     <div><Label>Estado</Label><Select value={status} onValueChange={(value) => setStatus(value as StatusFilter)}><SelectTrigger className="mt-1 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="todos">Todos</SelectItem><SelectItem value="a_tiempo">A tiempo</SelectItem><SelectItem value="tarde">Tarde</SelectItem><SelectItem value="no_reportado">No reportó</SelectItem></SelectContent></Select></div>
@@ -907,13 +1072,13 @@ function AttendanceHistoryCards({ title, subtitle, rows, summary, loading, page,
   </div>;
 }
 
-function AttendanceTable({ title, subtitle, rows, loading, page, onPageChange, total, onSelect, onEdit }: { title: string; subtitle: string; rows: AttendanceRow[]; loading: boolean; page: number; onPageChange: (page: number) => void; total: number; onSelect: (row: AttendanceRow) => void; onEdit: (row: AttendanceRow) => void }) {
+function AttendanceTable({ title, subtitle, rows, loading, page, onPageChange, total, onSelect, onEdit, emptyTitle, emptyDescription }: { title: string; subtitle: string; rows: AttendanceRow[]; loading: boolean; page: number; onPageChange: (page: number) => void; total: number; onSelect: (row: AttendanceRow) => void; onEdit: (row: AttendanceRow) => void; emptyTitle: string; emptyDescription: string }) {
   const visibleRows = useMemo(() => rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), [page, rows]);
   useEffect(() => { if (!loading && total > 0 && page > Math.ceil(total / PAGE_SIZE)) onPageChange(Math.max(1, Math.ceil(total / PAGE_SIZE))); }, [loading, onPageChange, page, total]);
   return <Card className="overflow-hidden border-border/50 bg-card/70 shadow-none">
     <CardHeader className="flex flex-row items-center justify-between gap-3 border-b border-border/40 px-4 py-3 sm:px-5"><div><CardTitle className="text-base">{title}</CardTitle><p className="text-xs text-muted-foreground">{subtitle}</p></div><Badge variant="outline">{total} {total === 1 ? "registro" : "registros"}</Badge></CardHeader>
     <CardContent className="p-0">
-      {loading && rows.length === 0 ? <div className="p-10 text-center text-sm text-muted-foreground">Cargando registros...</div> : total === 0 ? <div className="p-10 text-center"><CalendarDays className="mx-auto h-7 w-7 text-muted-foreground/50" /><p className="mt-3 text-sm font-medium">No hay registros para estos filtros</p><p className="mt-1 text-xs text-muted-foreground">Cambia la fecha o limpia la búsqueda.</p></div> : <>
+      {loading && rows.length === 0 ? <div className="p-10 text-center text-sm text-muted-foreground">Cargando registros...</div> : total === 0 ? <div className="p-10 text-center"><CalendarDays className="mx-auto h-7 w-7 text-muted-foreground/50" /><p className="mt-3 text-sm font-medium">{emptyTitle}</p><p className="mt-1 text-xs text-muted-foreground">{emptyDescription}</p></div> : <>
         <div className={cn("overflow-x-auto transition-opacity", loading && "opacity-60")}><Table><TableHeader><TableRow><TableHead>Trabajador</TableHead><TableHead>Programada</TableHead><TableHead>Llegada</TableHead><TableHead>Estado</TableHead><TableHead>Minutos</TableHead><TableHead>Descuento</TableHead><TableHead>Liquidación</TableHead><TableHead className="text-right">Acciones</TableHead></TableRow></TableHeader>
           <TableBody>{visibleRows.map((row) => { const meta = statusMeta(row); const Icon = meta.icon; return <TableRow key={row.id}>
             <TableCell><button type="button" onClick={() => onSelect(row)} className="flex items-center gap-2 text-left"><span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gold/10 text-xs font-semibold text-gold">{(row.usuarioNombre || "?").split(" ").map((part) => part[0]).slice(0, 2).join("")}</span><span className="min-w-0"><span className="block truncate font-medium hover:text-gold">{row.usuarioNombre || row.usuarioId}</span><span className="block max-w-48 truncate text-xs text-muted-foreground">{formatDate(row.fecha)}</span></span></button></TableCell>

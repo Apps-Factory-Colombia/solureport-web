@@ -3619,6 +3619,46 @@ async function attendanceMemos(payload: Payload, user: UserContext) {
   return { items: rows.map((row) => mapMemo(row, eventsByMemo.get(row.id) || [])), total: number(countRows[0]?.total), page, pageSize };
 }
 
+async function insertAttendanceMemoEvents(client: any, memoId: string, events: any[]) {
+  if (!events.length) return 0;
+  const snapshots = events.map((event, index) => ({
+    asistencia_id: event.id,
+    orden: index,
+    fecha_snapshot: dateOnly(event.fecha) || event.fecha,
+    hora_programada_snapshot: event.hora_entrada_programada || null,
+    hora_llegada_snapshot: event.hora_entrada_real || null,
+    minutos_snapshot: number(event.minutos_retraso),
+    minutos_adeudados_snapshot: number(event.minutos_adeudados ?? event.minutos_retraso),
+    estado_snapshot: event.estado_entrada || null,
+    categoria_snapshot: event.categoria_llegada || null,
+    porcentaje_snapshot: number(event.porcentaje_descuento),
+    foto_url_snapshot: event.foto_llegada_url || null,
+    ubicacion_snapshot: event.ubicacion_llegada_direccion || null,
+  }));
+  const { rowCount } = await client.query(
+    `INSERT INTO public.asistencia_memorando_eventos
+       (memorando_id, asistencia_id, orden, fecha_snapshot, hora_programada_snapshot,
+        hora_llegada_snapshot, minutos_snapshot, minutos_adeudados_snapshot,
+        estado_snapshot, categoria_snapshot, porcentaje_snapshot, foto_url_snapshot,
+        ubicacion_snapshot)
+     SELECT $1, event.asistencia_id, event.orden, event.fecha_snapshot,
+            event.hora_programada_snapshot, event.hora_llegada_snapshot,
+            event.minutos_snapshot, event.minutos_adeudados_snapshot,
+            event.estado_snapshot, event.categoria_snapshot, event.porcentaje_snapshot,
+            event.foto_url_snapshot, event.ubicacion_snapshot
+       FROM jsonb_to_recordset($2::jsonb) AS event(
+         asistencia_id uuid, orden integer, fecha_snapshot date,
+         hora_programada_snapshot time, hora_llegada_snapshot time,
+         minutos_snapshot integer, minutos_adeudados_snapshot integer,
+         estado_snapshot text, categoria_snapshot text, porcentaje_snapshot numeric,
+         foto_url_snapshot text, ubicacion_snapshot text
+       )
+     ON CONFLICT (memorando_id, asistencia_id) DO NOTHING`,
+    [memoId, JSON.stringify(snapshots)],
+  );
+  return rowCount || 0;
+}
+
 async function createAttendanceMemo(payload: Payload, user: UserContext) {
   await requireAdmin(user);
   const eventIds = uniqueIds(jsonArray(payload.asistenciaIds).map((id) => String(id)));
@@ -3653,25 +3693,11 @@ async function createAttendanceMemo(payload: Payload, user: UserContext) {
     );
     if (existingRows[0]) {
       const existingMemo = existingRows[0];
-      if (existingMemo.estado !== "firmado") {
-        for (const [index, event] of events.entries()) {
-          await client.query(
-            `INSERT INTO public.asistencia_memorando_eventos
-               (memorando_id, asistencia_id, orden, fecha_snapshot, hora_programada_snapshot,
-                hora_llegada_snapshot, minutos_snapshot, minutos_adeudados_snapshot,
-                estado_snapshot, categoria_snapshot, porcentaje_snapshot, foto_url_snapshot,
-                ubicacion_snapshot)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-             ON CONFLICT (memorando_id, asistencia_id) DO NOTHING`,
-            [existingMemo.id, event.id, index, event.fecha, event.hora_entrada_programada,
-              event.hora_entrada_real, number(event.minutos_retraso),
-              number(event.minutos_adeudados ?? event.minutos_retraso), event.estado_entrada,
-              event.categoria_llegada, number(event.porcentaje_descuento), event.foto_llegada_url,
-              event.ubicacion_llegada_direccion],
-          );
-        }
-        await client.query("UPDATE public.asistencia_memorandos SET updated_at = clock_timestamp() WHERE id = $1", [existingMemo.id]);
+      if (existingMemo.estado === "firmado") {
+        throw new Error(`El memorando ${existingMemo.numero} ya está firmado y no admite nuevas incidencias.`);
       }
+      await insertAttendanceMemoEvents(client, existingMemo.id, events);
+      await client.query("UPDATE public.asistencia_memorandos SET updated_at = clock_timestamp() WHERE id = $1", [existingMemo.id]);
       const memoResult = await client.query(
         `SELECT m.*, u.nombre AS usuario_nombre, u.apellido AS usuario_apellido
            FROM public.asistencia_memorandos m
@@ -3703,24 +3729,242 @@ async function createAttendanceMemo(payload: Payload, user: UserContext) {
         String(payload.fundamento || "").trim() || null,
         String(payload.regimenSancionatorio || "").trim() || null, user.id],
     );
-    for (const [index, event] of events.entries()) {
-      await client.query(
-        `INSERT INTO public.asistencia_memorando_eventos
-           (memorando_id,asistencia_id,orden,fecha_snapshot,hora_programada_snapshot,
-            hora_llegada_snapshot,minutos_snapshot,minutos_adeudados_snapshot,
-            estado_snapshot,categoria_snapshot,porcentaje_snapshot,foto_url_snapshot,ubicacion_snapshot)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-         ON CONFLICT (memorando_id,asistencia_id) DO NOTHING`,
-        [memoResult.rows[0].id, event.id, index, event.fecha, event.hora_entrada_programada,
-          event.hora_entrada_real, number(event.minutos_retraso),
-          number(event.minutos_adeudados ?? event.minutos_retraso), event.estado_entrada,
-          event.categoria_llegada, number(event.porcentaje_descuento), event.foto_llegada_url,
-          event.ubicacion_llegada_direccion],
-      );
-    }
+    await insertAttendanceMemoEvents(client, memoResult.rows[0].id, events);
     await client.query("UPDATE public.asistencia_memorandos SET updated_at = clock_timestamp() WHERE id = $1", [memoResult.rows[0].id]);
     const eventResult = await client.query("SELECT * FROM public.asistencia_memorando_eventos WHERE memorando_id = $1 ORDER BY orden", [memoResult.rows[0].id]);
     return mapMemo({ ...memoResult.rows[0], usuario_nombre: events[0].usuario_nombre, usuario_apellido: events[0].usuario_apellido }, eventResult.rows);
+  });
+}
+
+async function attendanceMemoPeriodEvents(
+  query: (text: string, values: unknown[]) => Promise<any>,
+  start: string,
+  end: string,
+) {
+  const { rows } = await query(
+    `SELECT r.*, u.nombre AS usuario_nombre, u.apellido AS usuario_apellido,
+            p.id AS periodo_id, p.fecha_inicio AS periodo_fecha_inicio,
+            p.fecha_fin AS periodo_fecha_fin,
+            m.id AS memo_actual_id, m.numero AS memo_actual_numero,
+            m.estado AS memo_actual_estado, m.eliminado_en AS memo_actual_eliminado_en
+       FROM public.registros_asistencia r
+       JOIN public.usuarios u ON u.id = r.usuario_id
+       LEFT JOIN LATERAL (
+         SELECT id, fecha_inicio, fecha_fin
+           FROM public.periodos_liquidacion
+          WHERE r.fecha BETWEEN fecha_inicio AND fecha_fin
+          ORDER BY fecha_inicio DESC
+          LIMIT 1
+       ) p ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT id, numero, estado, eliminado_en
+           FROM public.asistencia_memorandos
+          WHERE usuario_id = r.usuario_id
+            AND periodo_id IS NOT DISTINCT FROM p.id
+          ORDER BY CASE
+                     WHEN eliminado_en IS NULL AND estado NOT IN ('firmado', 'anulado') THEN 0
+                     WHEN eliminado_en IS NULL AND estado = 'firmado' THEN 1
+                     WHEN eliminado_en IS NULL AND estado = 'anulado' THEN 2
+                     ELSE 3
+                   END,
+                   generado_en DESC
+          LIMIT 1
+       ) m ON TRUE
+      WHERE r.fecha BETWEEN $1 AND $2
+        AND (
+          r.categoria_llegada IN ('tardanza_leve', 'tardanza_mayor', 'reposicion')
+          OR (r.categoria_llegada IS NULL AND r.estado_entrada = 'tarde')
+        )
+      ORDER BY r.usuario_id, p.id NULLS LAST, r.fecha, r.hora_entrada_programada`,
+    [start, end],
+  );
+  return rows;
+}
+
+function groupAttendanceMemoPeriodEvents(events: any[]) {
+  const groups = new Map<string, {
+    usuarioId: string;
+    periodoId: string | null;
+    periodoFechaInicio: string | null;
+    periodoFechaFin: string | null;
+    nombre: string;
+    memoActual: { id: string; numero: string; estado: string; eliminadoEn: unknown } | null;
+    eventos: any[];
+  }>();
+  for (const event of events) {
+    const usuarioId = String(event.usuario_id);
+    const periodoId = event.periodo_id ? String(event.periodo_id) : null;
+    const key = `${usuarioId}:${periodoId || "sin-periodo"}`;
+    const existingGroup = groups.get(key);
+    if (existingGroup) {
+      existingGroup.eventos.push(event);
+      continue;
+    }
+    groups.set(key, {
+      usuarioId,
+      periodoId,
+      periodoFechaInicio: dateOnly(event.periodo_fecha_inicio),
+      periodoFechaFin: dateOnly(event.periodo_fecha_fin),
+      nombre: [event.usuario_nombre, event.usuario_apellido].filter(Boolean).join(" "),
+      memoActual: event.memo_actual_id
+        ? {
+            id: String(event.memo_actual_id),
+            numero: String(event.memo_actual_numero),
+            estado: String(event.memo_actual_estado),
+            eliminadoEn: event.memo_actual_eliminado_en,
+          }
+        : null,
+      eventos: [event],
+    });
+  }
+  return [...groups.values()].sort((a, b) =>
+    a.nombre.localeCompare(b.nombre, "es") || (a.periodoId || "").localeCompare(b.periodoId || ""),
+  );
+}
+
+async function previewAttendanceMemosForPeriod(payload: Payload, user: UserContext) {
+  await requireAdmin(user);
+  const start = attendanceDate(payload.fechaInicio);
+  const end = attendanceDate(payload.fechaFin, start);
+  if (start > end) throw new Error("El rango de asistencia es inválido.");
+  const daysInRange = (Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000 + 1;
+  if (daysInRange > 31) throw new Error("La vista previa está limitada a un periodo de máximo 31 días.");
+
+  const events = await attendanceMemoPeriodEvents((text, values) => dbQuery(text, values), start, end);
+  const groups = groupAttendanceMemoPeriodEvents(events);
+  return {
+    fechaInicio: start,
+    fechaFin: end,
+    eventos: events.length,
+    trabajadores: new Set(groups.map((group) => group.usuarioId)).size,
+    items: groups.map((group) => ({
+      usuarioId: group.usuarioId,
+      nombre: group.nombre,
+      periodoId: group.periodoId || undefined,
+      periodoFechaInicio: group.periodoFechaInicio || undefined,
+      periodoFechaFin: group.periodoFechaFin || undefined,
+      memoActual: group.memoActual
+        ? {
+            numero: group.memoActual.numero,
+            estado: group.memoActual.estado,
+            eliminado: Boolean(group.memoActual.eliminadoEn),
+          }
+        : undefined,
+      incidencias: group.eventos.map((event) => ({
+        id: String(event.id),
+        fecha: dateOnly(event.fecha) || "",
+        horaProgramada: event.hora_entrada_programada ? String(event.hora_entrada_programada).slice(0, 5) : undefined,
+        horaLlegada: event.hora_entrada_real ? String(event.hora_entrada_real).slice(0, 5) : undefined,
+        categoria: event.categoria_llegada || (event.estado_entrada === "tarde" ? "tardanza_leve" : undefined),
+        minutosRetraso: number(event.minutos_retraso),
+        minutosAdeudados: number(event.minutos_adeudados ?? event.minutos_retraso),
+        porcentaje: number(event.porcentaje_descuento),
+      })),
+    })),
+  };
+}
+
+async function createAttendanceMemosForPeriod(payload: Payload, user: UserContext) {
+  await requireAdmin(user);
+  const start = attendanceDate(payload.fechaInicio);
+  const end = attendanceDate(payload.fechaFin, start);
+  if (start > end) throw new Error("El rango de asistencia es inválido.");
+  const daysInRange = (Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000 + 1;
+  if (daysInRange > 31) throw new Error("La generación masiva está limitada a un periodo de máximo 31 días.");
+
+  return withTransaction(async (client) => {
+    const events = await attendanceMemoPeriodEvents((text, values) => client.query(text, values), start, end);
+    const groups = groupAttendanceMemoPeriodEvents(events);
+
+    const result = {
+      fechaInicio: start,
+      fechaFin: end,
+      eventos: events.length,
+      trabajadores: new Set(groups.map((group) => group.usuarioId)).size,
+      creados: 0,
+      actualizados: 0,
+      sinCambios: 0,
+      omitidosFirmados: 0,
+      omitidosAnulados: 0,
+      omitidosEliminados: 0,
+    };
+
+    const orderedGroups = [...groups].sort((a, b) =>
+      `${a.usuarioId}:${a.periodoId || ""}`.localeCompare(`${b.usuarioId}:${b.periodoId || ""}`),
+    );
+    for (const group of orderedGroups) {
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        [`attendance-memo:${group.usuarioId}:${group.periodoId || "sin-periodo"}`],
+      );
+      const { rows: existingRows } = await client.query(
+        `SELECT *
+           FROM public.asistencia_memorandos
+          WHERE usuario_id = $1
+            AND periodo_id IS NOT DISTINCT FROM $2::uuid
+          ORDER BY CASE
+                     WHEN eliminado_en IS NULL AND estado NOT IN ('firmado', 'anulado') THEN 0
+                     WHEN eliminado_en IS NULL AND estado = 'firmado' THEN 1
+                     WHEN eliminado_en IS NULL AND estado = 'anulado' THEN 2
+                     ELSE 3
+                   END,
+                   generado_en DESC
+          LIMIT 1
+          FOR UPDATE`,
+        [group.usuarioId, group.periodoId],
+      );
+      const existingMemo = existingRows[0];
+      if (existingMemo) {
+        if (existingMemo.eliminado_en) {
+          result.omitidosEliminados += 1;
+          continue;
+        }
+        if (existingMemo.estado === "firmado") {
+          result.omitidosFirmados += 1;
+          continue;
+        }
+        if (existingMemo.estado === "anulado") {
+          result.omitidosAnulados += 1;
+          continue;
+        }
+
+        const addedEvents = await insertAttendanceMemoEvents(client, existingMemo.id, group.eventos);
+        if (addedEvents > 0) {
+          await client.query(
+            "UPDATE public.asistencia_memorandos SET updated_at = clock_timestamp() WHERE id = $1",
+            [existingMemo.id],
+          );
+          result.actualizados += 1;
+        } else {
+          result.sinCambios += 1;
+        }
+        continue;
+      }
+
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('asistencia_memo_numbering'))");
+      const { rows: sequenceRows } = await client.query(
+        "SELECT COUNT(*)::int AS total FROM public.asistencia_memorandos",
+      );
+      const year = dateOnly(group.eventos[0].fecha)?.slice(0, 4) || String(new Date().getFullYear());
+      const numero = `MEMO-${year}-${String(number(sequenceRows[0]?.total) + 1).padStart(3, "0")}`;
+      const desde = `${start.slice(8, 10)}/${start.slice(5, 7)}/${start.slice(0, 4)}`;
+      const hasta = `${end.slice(8, 10)}/${end.slice(5, 7)}/${end.slice(0, 4)}`;
+      const narrativa = `Se deja constancia de ${group.eventos.length} llegada(s) tarde o fuera del corte registrada(s) para ${group.nombre} entre el ${desde} y el ${hasta}. El detalle cronológico y la evidencia disponible se adjuntan en este documento.`;
+      const { rows: memoRows } = await client.query(
+        `INSERT INTO public.asistencia_memorandos
+           (usuario_id, periodo_id, numero, tipo, estado, titulo, narrativa,
+            plantilla_version, generado_por_id)
+         VALUES ($1,$2,$3,$4,'pendiente',$5,$6,'asistencia-v5-batch',$7)
+         RETURNING id`,
+        [group.usuarioId, group.periodoId, numero, inferMemoType(group.eventos),
+          "Llamado de atención por tardanzas del periodo", narrativa, user.id],
+      );
+      const memoId = memoRows[0].id;
+      await insertAttendanceMemoEvents(client, memoId, group.eventos);
+      result.creados += 1;
+    }
+
+    return result;
   });
 }
 
@@ -4472,6 +4716,8 @@ async function execute(action: string, payload: Payload, user: UserContext): Pro
     case "attendance.fortnightly": return attendanceFortnightly(payload, user);
     case "attendance.memos": return attendanceMemos(payload, user);
     case "attendance.memo.create": return createAttendanceMemo(payload, user);
+    case "attendance.memos.preview-period": return previewAttendanceMemosForPeriod(payload, user);
+    case "attendance.memos.generate-period": return createAttendanceMemosForPeriod(payload, user);
     case "attendance.memo.update": return updateAttendanceMemo(payload, user);
 
     case "arrivals.list": {
